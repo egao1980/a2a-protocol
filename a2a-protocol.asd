@@ -1,7 +1,7 @@
 (defsystem "a2a-protocol"
   :version "0.2.1"
   :description "CLOS Agent2Agent protocol for cl-stack (A2A 1.0)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("rpc-protocol" "json-protocol" "json-backend-jzon"
                "secrets-protocol" "crypto-backend-ironclad")
