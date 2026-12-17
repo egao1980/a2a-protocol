@@ -62,29 +62,33 @@
 (defun task-state-to-wire (state)
   (%lookup-wire *task-states* state))
 
-(defun task-state-from-wire (wire)
+(defun %wire-key-match (wire table)
+  "The table key whose wire name, or whose own name with - and _ folded,
+   equals WIRE (case ignored). Never interns: input is only compared."
   (let ((s (if (stringp wire) wire (princ-to-string wire))))
-    (or (car (rassoc s *task-states* :test #'string-equal))
-        (let ((kw (intern (string-upcase (substitute #\- #\_ s)) :keyword)))
-          (cond
-            ((eq kw :cancelled) :canceled)
-            ((assoc kw *task-states*) kw)
-            (t (error 'a2a-error
-                      :message (format nil "unknown task state ~s" wire)
-                      :code rpc-protocol:+invalid-params+)))))))
+    (flet ((fold (string) (substitute #\- #\_ string)))
+      (car (find-if (lambda (entry)
+                      (or (string-equal s (cdr entry))
+                          (string-equal (fold s) (fold (symbol-name (car entry))))))
+                    table)))))
+
+(defun task-state-from-wire (wire)
+  (let ((key (%wire-key-match wire *task-states*)))
+    (cond
+      ((eq key :cancelled) :canceled)
+      (key key)
+      (t (error 'a2a-error
+                :message "unknown task state"
+                :code rpc-protocol:+invalid-params+)))))
 
 (defun role-to-wire (role)
   (%lookup-wire *roles* role))
 
 (defun role-from-wire (wire)
-  (let ((s (if (stringp wire) wire (princ-to-string wire))))
-    (or (car (rassoc s *roles* :test #'string-equal))
-        (let ((kw (intern (string-upcase (substitute #\- #\_ s)) :keyword)))
-          (if (assoc kw *roles*)
-              kw
-              (error 'a2a-error
-                     :message (format nil "unknown role ~s" wire)
-                     :code rpc-protocol:+invalid-params+))))))
+  (or (%wire-key-match wire *roles*)
+      (error 'a2a-error
+             :message "unknown role"
+             :code rpc-protocol:+invalid-params+)))
 
 ;;; --- parts / message / artifact / task ------------------------------------
 
@@ -316,7 +320,11 @@
                              (or (agent-card-default-output-modes card) '("text/plain")))
    "skills" (map 'vector #'encode-agent-skill (or (agent-card-skills card) #()))
    "documentationUrl" (or (agent-card-documentation-url card) :omit)
-   "iconUrl" (or (agent-card-icon-url card) :omit)))
+   "iconUrl" (or (agent-card-icon-url card) :omit)
+   "securitySchemes" (or (agent-card-security-schemes card) :omit)
+   "security" (if (agent-card-security card)
+                  (%as-vector (agent-card-security card))
+                  :omit)))
 
 (defun decode-agent-card (obj)
   (let ((ifaces (mapcar #'decode-agent-interface
@@ -334,4 +342,7 @@
      :skills (mapcar #'decode-agent-skill (%as-list (param obj "skills")))
      :documentation-url (param obj "documentationUrl")
      :icon-url (param obj "iconUrl")
-     :url (param obj "url"))))
+     :url (param obj "url")
+     :security-schemes (let ((s (param obj "securitySchemes")))
+                         (and (hash-table-p s) s))
+     :security (%as-list (param obj "security")))))

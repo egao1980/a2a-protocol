@@ -141,7 +141,13 @@
    #:role-from-wire
    #:terminal-state-p
    #:make-id
-   #:iso8601-now)
+   #:iso8601-now
+   #:*a2a-principal*
+   #:agent-card-security-schemes
+   #:agent-card-security
+   #:a2a-agent-max-tasks
+   #:a2a-agent-executor
+   #:a2a-agent-max-running)
   (:documentation
    "A2A 1.0 CLOS protocol. JSON-RPC methods are PascalCase (SendMessage, …);
     slash aliases (message/send, …) are accepted on dispatch."))

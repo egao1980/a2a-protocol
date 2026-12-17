@@ -22,6 +22,12 @@
 
 (defvar *a2a-backend* nil)
 
+(defvar *a2a-principal* nil
+  "Who is calling, as the binding authenticated them (any EQUAL-comparable
+   value; NIL = anonymous). DISPATCH-A2A-METHOD binds it from :PRINCIPAL.
+   An A2A-AGENT stores it on each task it creates and shows a task only to
+   the same principal. GetExtendedAgentCard needs a non-NIL principal.")
+
 (defclass a2a-backend ()
   ()
   (:documentation "Transport adapter. Concrete backends live in a2a-backend-*."))
@@ -96,14 +102,20 @@
                       :accessor agent-card-documentation-url :initform nil)
    (icon-url :initarg :icon-url :accessor agent-card-icon-url :initform nil)
    (provider :initarg :provider :accessor agent-card-provider :initform nil)
-   (url :initarg :url :accessor agent-card-url :initform nil)))
+   (url :initarg :url :accessor agent-card-url :initform nil)
+   (security-schemes :initarg :security-schemes
+                     :accessor agent-card-security-schemes :initform nil
+                     :documentation "securitySchemes: JSON object, name → scheme.")
+   (security :initarg :security :accessor agent-card-security :initform nil
+             :documentation "security: list of JSON objects, scheme name → scopes.")))
 
 (defun %default-interfaces (url)
   (list (make-agent-interface (or url "http://127.0.0.1/"))))
 
 (defun make-agent-card (&key name description version supported-interfaces
                           capabilities default-input-modes default-output-modes
-                          skills documentation-url icon-url provider url)
+                          skills documentation-url icon-url provider url
+                          security-schemes security)
   (make-instance 'agent-card
                  :name (or name "cl-stack-a2a")
                  :description (or description "A2A agent")
@@ -117,7 +129,9 @@
                  :documentation-url documentation-url
                  :icon-url icon-url
                  :provider provider
-                 :url url))
+                 :url url
+                 :security-schemes security-schemes
+                 :security security))
 
 ;;; --- message / part / artifact / task -------------------------------------
 
@@ -245,8 +259,22 @@
    (card :initarg :card :accessor a2a-agent-card :initform nil)
    (extended-card :initarg :extended-card :accessor a2a-agent-extended-card
                   :initform nil)
+   ;; Task store: TASKS and OWNERS (task id → principal) under LOCK.
    (tasks :initarg :tasks :accessor a2a-agent-tasks
           :initform (make-hash-table :test 'equal))
+   (owners :initform (make-hash-table :test 'equal) :reader %a2a-agent-owners)
+   (lock :initform (concurrency-protocol:make-lock :name "a2a-agent tasks")
+         :reader %a2a-agent-lock)
+   (max-tasks :initarg :max-tasks :accessor a2a-agent-max-tasks :initform 10000
+              :documentation "Most tasks kept. When full, the oldest terminal
+   task is dropped; with none, a new task is refused.")
+   (executor :initarg :executor :accessor a2a-agent-executor :initform nil
+             :documentation "Function of one thunk that runs a non-blocking
+   send's handler off the request. NIL: a new thread (concurrency-protocol).")
+   (max-running :initarg :max-running :accessor a2a-agent-max-running :initform 32
+                :documentation "Most non-blocking handlers running at once on the
+   default thread executor; past it a non-blocking send is refused.")
+   (running :initform 0 :accessor %a2a-agent-running)
    (handler :initarg :handler :accessor a2a-agent-handler :initform nil)
    (streaming-p :initarg :streaming-p :accessor a2a-agent-streaming-p
                 :initform t)))
@@ -256,7 +284,8 @@
     (setf (getf copy key) value)
     copy))
 
-(defun make-a2a-agent (&key name card extended-card handler (streaming-p t) url)
+(defun make-a2a-agent (&key name card extended-card handler (streaming-p t) url
+                         (max-tasks 10000) executor)
   (let* ((name (or name "cl-stack-a2a"))
          (card (or card
                    (make-agent-card
@@ -276,4 +305,6 @@
                    :card card
                    :extended-card extended-card
                    :handler handler
-                   :streaming-p streaming-p)))
+                   :streaming-p streaming-p
+                   :max-tasks max-tasks
+                   :executor executor)))
