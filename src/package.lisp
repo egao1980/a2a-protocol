@@ -147,7 +147,8 @@
    #:agent-card-security
    #:a2a-agent-max-tasks
    #:a2a-agent-executor
-   #:a2a-agent-max-running)
+   #:a2a-agent-max-running
+   #:a2a-agent-task-ttl)
   (:documentation
    "A2A 1.0 CLOS protocol. JSON-RPC methods are PascalCase (SendMessage, …);
     slash aliases (message/send, …) are accepted on dispatch."))
