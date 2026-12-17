@@ -104,6 +104,31 @@
   `(concurrency-protocol:with-lock ((%a2a-agent-lock ,agent))
      ,@body))
 
+(defun %drop-task (agent id)
+  "Under the store lock: forget task ID."
+  (remhash id (a2a-agent-tasks agent))
+  (remhash id (%a2a-agent-owners agent))
+  (remhash id (%a2a-agent-terminal-at agent)))
+
+(defun %drop-expired (agent)
+  "Under the store lock, when the agent has a TASK-TTL: stamp each terminal
+   task the first time the store sees it terminal, and drop those stamped
+   more than TASK-TTL seconds ago."
+  (let ((ttl (a2a-agent-task-ttl agent)))
+    (when ttl
+      (let ((now (get-internal-real-time))
+            (limit (* ttl internal-time-units-per-second))
+            (stamps (%a2a-agent-terminal-at agent))
+            (expired '()))
+        (maphash (lambda (id task)
+                   (when (terminal-state-p (a2a-task-state task))
+                     (let ((seen (gethash id stamps)))
+                       (cond ((null seen) (setf (gethash id stamps) now))
+                             ((> (- now seen) limit) (push id expired))))))
+                 (a2a-agent-tasks agent))
+        (dolist (id expired)
+          (%drop-task agent id))))))
+
 (defun %evict-one-terminal (agent)
   "Under the store lock: drop the terminal task with the oldest status
    timestamp. T when one was dropped."
@@ -117,8 +142,7 @@
                            stamp ts)))))
              (a2a-agent-tasks agent))
     (when victim
-      (remhash victim (a2a-agent-tasks agent))
-      (remhash victim (%a2a-agent-owners agent))
+      (%drop-task agent victim)
       t)))
 
 (defun %store-task (agent task)
@@ -129,6 +153,7 @@
     (%with-store (agent)
                  (let ((tasks (a2a-agent-tasks agent))
                        (limit (a2a-agent-max-tasks agent)))
+                   (%drop-expired agent)
                    (unless (nth-value 1 (gethash id tasks))
                      (if (and limit
                               (>= (hash-table-count tasks) limit)
@@ -136,7 +161,9 @@
                          (setf full t)
                          (setf (gethash id (%a2a-agent-owners agent)) *a2a-principal*)))
                    (unless full
-                     (setf (gethash id tasks) task))))
+                     (setf (gethash id tasks) task)
+                     (when (and (a2a-agent-task-ttl agent) (terminal-state-p (a2a-task-state task)))
+                       (setf (gethash id (%a2a-agent-terminal-at agent)) (get-internal-real-time))))))
     (when full
       (signal-a2a-error :message "task store is full"
                         :code rpc-protocol:+internal-error+))
@@ -148,6 +175,7 @@
   (let ((task nil)
         (visible nil))
     (%with-store (agent)
+                 (%drop-expired agent)
                  (multiple-value-bind (found present) (gethash task-id (a2a-agent-tasks agent))
                    (when (and present
                               (equal (gethash task-id (%a2a-agent-owners agent))
@@ -162,6 +190,7 @@
 (defun %owned-tasks (agent)
   (let ((out nil))
     (%with-store (agent)
+                 (%drop-expired agent)
                  (maphash (lambda (id task)
                             (when (equal (gethash id (%a2a-agent-owners agent)) *a2a-principal*)
                               (push task out)))

@@ -268,6 +268,11 @@
    (max-tasks :initarg :max-tasks :accessor a2a-agent-max-tasks :initform 10000
               :documentation "Most tasks kept. When full, the oldest terminal
    task is dropped; with none, a new task is refused.")
+   (task-ttl :initarg :task-ttl :accessor a2a-agent-task-ttl :initform nil
+             :documentation "Seconds a terminal task is kept, or NIL (no limit).
+   An expired terminal task is dropped on the next access or insert.")
+   ;; Task id → internal real time the store first saw the task terminal.
+   (terminal-at :initform (make-hash-table :test 'equal) :reader %a2a-agent-terminal-at)
    (executor :initarg :executor :accessor a2a-agent-executor :initform nil
              :documentation "Function of one thunk that runs a non-blocking
    send's handler off the request. NIL: a new thread (concurrency-protocol).")
@@ -285,7 +290,7 @@
     copy))
 
 (defun make-a2a-agent (&key name card extended-card handler (streaming-p t) url
-                         (max-tasks 10000) executor)
+                         (max-tasks 10000) task-ttl executor)
   (let* ((name (or name "cl-stack-a2a"))
          (card (or card
                    (make-agent-card
@@ -307,4 +312,5 @@
                    :handler handler
                    :streaming-p streaming-p
                    :max-tasks max-tasks
+                   :task-ttl task-ttl
                    :executor executor)))
