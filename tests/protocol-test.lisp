@@ -66,6 +66,29 @@
   (ok (eq :user (a2a-protocol:role-from-wire "ROLE_USER")))
   (ok (eq :agent (a2a-protocol:role-from-wire "agent"))))
 
+(deftest-parametrize wire-enums-do-not-intern
+    ((fn probe)
+     (#'a2a-protocol:role-from-wire "zz-a2a-role-probe-1")
+     (#'a2a-protocol:task-state-from-wire "zz_a2a_state_probe_2"))
+  (ok (signals (funcall fn probe) 'a2a-protocol:a2a-error))
+  (ok (null (find-symbol (string-upcase (substitute #\- #\_ probe)) :keyword))))
+
+(deftest dispatch-does-not-intern-wire-enums
+  (let ((agent (%echo-agent)))
+    (ok (signals (a2a-protocol:dispatch-a2a-method
+                  agent "SendMessage"
+                  (a2a-protocol:json-object
+                   "message" (a2a-protocol:json-object
+                              "messageId" "m" "role" "zz-a2a-role-probe-3"
+                              "parts" #())))
+                 'a2a-protocol:a2a-error))
+    (ok (signals (a2a-protocol:dispatch-a2a-method
+                  agent "ListTasks"
+                  (a2a-protocol:json-object "status" "zz_a2a_state_probe_4"))
+                 'a2a-protocol:a2a-error))
+    (ok (null (find-symbol "ZZ-A2A-ROLE-PROBE-3" :keyword)))
+    (ok (null (find-symbol "ZZ-A2A-STATE-PROBE-4" :keyword)))))
+
 (deftest message-json-roundtrip
   (let* ((msg (a2a-protocol:make-a2a-message
                :role :user :text "hi" :message-id "msg-1"))
@@ -128,7 +151,9 @@
     (ok (equal "alias" (%artifact-text task)))))
 
 (deftest cancel-and-errors
-  (let ((agent (%echo-agent)))
+  (let ((agent (a2a-protocol:make-a2a-agent
+                ;; Hold the background run so the task stays submitted.
+                :executor (lambda (thunk) (declare (ignore thunk))))))
     (ok (signals (a2a-protocol:dispatch-a2a-method
                   agent "GetTask" (a2a-protocol:json-object "id" "missing"))
                  'a2a-protocol:a2a-error))
@@ -164,7 +189,8 @@
     (ok (equal "echo"
                (gethash "name"
                         (a2a-protocol:dispatch-a2a-method
-                         agent "GetExtendedAgentCard" (a2a-protocol:json-object)))))))
+                         agent "GetExtendedAgentCard" (a2a-protocol:json-object)
+                         :principal "alice"))))))
 
 (deftest stream-echo
   (let* ((agent (%echo-agent))
@@ -319,3 +345,157 @@
     (a2a-protocol:a2a-error (c)
       (ok (typep c 'a2a-protocol:a2a-task-not-found))
       (ok (eq :task-not-found (a2a-protocol:a2a-error-reason c))))))
+
+(defun %send-params (text &key task-id return-immediately)
+  (let ((params (a2a-protocol:json-object
+                 "message" (a2a-protocol:encode-message
+                            (a2a-protocol:make-a2a-message :text text
+                                                           :task-id task-id)))))
+    (when return-immediately
+      (setf (gethash "configuration" params)
+            (a2a-protocol:json-object "returnImmediately" t)))
+    params))
+
+(defun %task-id-of (sent)
+  (gethash "id" (gethash "task" sent)))
+
+(defun %signals-not-found (thunk)
+  (handler-case (progn (funcall thunk) nil)
+    (a2a-protocol:a2a-error (c)
+      (eql a2a-protocol:+a2a-error-task-not-found+ (a2a-protocol:a2a-error-code c)))))
+
+(deftest tasks-are-scoped-to-the-principal
+  (let* ((agent (a2a-protocol:make-a2a-agent
+                 :handler (lambda (agent message task &key)
+                            (declare (ignore agent message))
+                            (setf (a2a-protocol:a2a-task-state task) :input-required)
+                            task)))
+         (a-id (%task-id-of (a2a-protocol:dispatch-a2a-method
+                             agent "SendMessage" (%send-params "secret of A")
+                             :principal "alice"))))
+    (flet ((as-bob (method params)
+             (a2a-protocol:dispatch-a2a-method agent method params :principal "bob")))
+      (ok (eql 0 (gethash "totalSize" (as-bob "ListTasks" (a2a-protocol:json-object)))))
+      (ok (eql 0 (gethash "totalSize" (a2a-protocol:dispatch-a2a-method
+                                       agent "ListTasks" (a2a-protocol:json-object))))
+          "no principal sees no one else's tasks either")
+      (ok (%signals-not-found
+           (lambda () (as-bob "GetTask" (a2a-protocol:json-object "id" a-id)))))
+      (ok (%signals-not-found
+           (lambda () (as-bob "CancelTask" (a2a-protocol:json-object "id" a-id)))))
+      (ok (%signals-not-found
+           (lambda () (as-bob "SendMessage" (%send-params "hijack" :task-id a-id)))))
+      (ok (%signals-not-found
+           (lambda () (as-bob "SubscribeToTask" (a2a-protocol:json-object "id" a-id))))))
+    (ok (eql 1 (gethash "totalSize" (a2a-protocol:dispatch-a2a-method
+                                     agent "ListTasks" (a2a-protocol:json-object)
+                                     :principal "alice"))))
+    (ok (equal a-id (gethash "id" (a2a-protocol:dispatch-a2a-method
+                                   agent "GetTask" (a2a-protocol:json-object "id" a-id)
+                                   :principal "alice"))))))
+
+(deftest extended-card-needs-a-principal
+  (let* ((card (a2a-protocol:make-agent-card :name "private"))
+         (agent (a2a-protocol:make-a2a-agent :name "echo" :extended-card card)))
+    (ok (signals (a2a-protocol:dispatch-a2a-method
+                  agent "GetExtendedAgentCard" (a2a-protocol:json-object))
+                 'a2a-protocol:a2a-error))
+    (ok (equal "private"
+               (gethash "name" (a2a-protocol:dispatch-a2a-method
+                                agent "GetExtendedAgentCard" (a2a-protocol:json-object)
+                                :principal "alice"))))))
+
+(deftest concurrent-sends-keep-the-store-intact
+  (let* ((agent (%echo-agent))
+         (threads (loop for i below 8
+                        collect (concurrency-protocol:make-thread
+                                 (lambda ()
+                                   (dotimes (j 25)
+                                     (a2a-protocol:dispatch-a2a-method
+                                      agent "SendMessage" (%send-params "x"))))
+                                 :name "a2a-test-sender"))))
+    (mapc #'concurrency-protocol:join-thread threads)
+    (ok (eql 200 (gethash "totalSize" (a2a-protocol:dispatch-a2a-method
+                                       agent "ListTasks" (a2a-protocol:json-object)))))))
+
+(deftest task-store-is-capped
+  (let ((agent (a2a-protocol:make-a2a-agent :max-tasks 3)))
+    (dotimes (i 5)
+      (a2a-protocol:dispatch-a2a-method agent "SendMessage" (%send-params "done")))
+    (ok (eql 3 (gethash "totalSize" (a2a-protocol:dispatch-a2a-method
+                                     agent "ListTasks" (a2a-protocol:json-object))))
+        "oldest terminal tasks are evicted"))
+  (let ((agent (a2a-protocol:make-a2a-agent
+                :max-tasks 2
+                :handler (lambda (agent message task &key)
+                           (declare (ignore agent message))
+                           (setf (a2a-protocol:a2a-task-state task) :input-required)
+                           task))))
+    (dotimes (i 2)
+      (a2a-protocol:dispatch-a2a-method agent "SendMessage" (%send-params "open")))
+    (ok (signals (a2a-protocol:dispatch-a2a-method
+                  agent "SendMessage" (%send-params "one too many"))
+                 'a2a-protocol:a2a-error)
+        "no terminal task to evict: refused")))
+
+(deftest return-immediately-runs-the-handler-in-the-background
+  (let* ((calls 0)
+         (agent (a2a-protocol:make-a2a-agent
+                 :handler (lambda (agent message task &key)
+                            (declare (ignore agent message))
+                            (sleep 0.05)
+                            (incf calls)
+                            (setf (a2a-protocol:a2a-task-state task) :completed)
+                            task)))
+         (sent (a2a-protocol:dispatch-a2a-method
+                agent "SendMessage" (%send-params "later" :return-immediately t)
+                :principal "alice"))
+         (id (%task-id-of sent))
+         (state nil))
+    (ok (member (gethash "state" (gethash "status" (gethash "task" sent)))
+                '("TASK_STATE_SUBMITTED" "TASK_STATE_WORKING") :test #'equal))
+    (loop repeat 100
+          do (setf state (gethash "state" (gethash "status"
+                                                   (a2a-protocol:dispatch-a2a-method
+                                                    agent "GetTask"
+                                                    (a2a-protocol:json-object "id" id)
+                                                    :principal "alice"))))
+          until (equal state "TASK_STATE_COMPLETED")
+          do (sleep 0.05))
+    (ok (equal "TASK_STATE_COMPLETED" state))
+    (ok (eql 1 calls))))
+
+(deftest return-immediately-uses-the-executor-and-records-failure
+  (let* ((agent (a2a-protocol:make-a2a-agent
+                 :executor (lambda (thunk) (funcall thunk))
+                 :handler (lambda (agent message task &key)
+                            (declare (ignore agent message task))
+                            (error "boom"))))
+         (id (%task-id-of (a2a-protocol:dispatch-a2a-method
+                           agent "SendMessage"
+                           (%send-params "x" :return-immediately t)))))
+    (ok (equal "TASK_STATE_FAILED"
+               (gethash "state" (gethash "status"
+                                         (a2a-protocol:dispatch-a2a-method
+                                          agent "GetTask"
+                                          (a2a-protocol:json-object "id" id))))))))
+
+(deftest card-security-roundtrip
+  (let* ((schemes (a2a-protocol:json-object
+                   "bearer" (a2a-protocol:json-object
+                             "httpAuthSecurityScheme"
+                             (a2a-protocol:json-object "scheme" "Bearer"))))
+         (card (a2a-protocol:make-agent-card
+                :name "secure"
+                :security-schemes schemes
+                :security (list (a2a-protocol:json-object "bearer" #()))))
+         (wire (a2a-protocol:encode-agent-card card))
+         (decoded (a2a-protocol:decode-agent-card
+                   (a2a-protocol:decode-json (a2a-protocol:encode-json wire)))))
+    (ok (hash-table-p (gethash "securitySchemes" wire)))
+    (ok (= 1 (length (gethash "security" wire))))
+    (ok (hash-table-p (gethash "bearer" (a2a-protocol:agent-card-security-schemes decoded))))
+    (ok (= 1 (length (a2a-protocol:agent-card-security decoded))))
+    (ng (nth-value 1 (gethash "securitySchemes"
+                              (a2a-protocol:encode-agent-card
+                               (a2a-protocol:make-agent-card :name "open")))))))
