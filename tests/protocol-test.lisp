@@ -438,6 +438,45 @@
                  'a2a-protocol:a2a-error)
         "no terminal task to evict: refused")))
 
+(deftest task-ttl-evicts-expired-terminal-tasks
+  (ok (null (a2a-protocol:a2a-agent-task-ttl (a2a-protocol:make-a2a-agent)))
+      "default: no TTL, tasks are kept")
+  (let* ((agent (a2a-protocol:make-a2a-agent
+                 :task-ttl 0.2
+                 :handler (lambda (agent message task &key)
+                            (declare (ignore agent))
+                            (setf (a2a-protocol:a2a-task-state task)
+                                  (if (equal "open" (a2a-protocol:message-text message))
+                                      :input-required
+                                      :completed))
+                            task)))
+         (done (%task-id-of (a2a-protocol:dispatch-a2a-method
+                             agent "SendMessage" (%send-params "done"))))
+         (open (%task-id-of (a2a-protocol:dispatch-a2a-method
+                             agent "SendMessage" (%send-params "open")))))
+    (ok (a2a-protocol:dispatch-a2a-method
+         agent "GetTask" (a2a-protocol:json-object "id" done))
+        "a fresh terminal task is kept")
+    (sleep 0.35)
+    (ok (%signals-not-found
+         (lambda ()
+           (a2a-protocol:dispatch-a2a-method
+            agent "GetTask" (a2a-protocol:json-object "id" done))))
+        "an expired terminal task is gone on access")
+    (ok (a2a-protocol:dispatch-a2a-method
+         agent "GetTask" (a2a-protocol:json-object "id" open))
+        "a task that is not terminal never expires")
+    (ok (eql 1 (gethash "totalSize" (a2a-protocol:dispatch-a2a-method
+                                     agent "ListTasks" (a2a-protocol:json-object))))))
+  (let ((agent (a2a-protocol:make-a2a-agent :task-ttl 0.2)))
+    (dotimes (i 2)
+      (a2a-protocol:dispatch-a2a-method agent "SendMessage" (%send-params "done")))
+    (sleep 0.35)
+    (a2a-protocol:dispatch-a2a-method agent "SendMessage" (%send-params "new"))
+    (ok (eql 1 (gethash "totalSize" (a2a-protocol:dispatch-a2a-method
+                                     agent "ListTasks" (a2a-protocol:json-object))))
+        "expired terminal tasks are dropped, the new one stays")))
+
 (deftest return-immediately-runs-the-handler-in-the-background
   (let* ((calls 0)
          (agent (a2a-protocol:make-a2a-agent
