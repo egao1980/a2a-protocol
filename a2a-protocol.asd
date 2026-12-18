@@ -20,7 +20,7 @@
   :depends-on ("a2a-protocol" "rpc-backend-inprocess"
                ;; loopback HTTP: serve-a2a with :authenticate (#15)
                (:version "rpc-backend-http" "0.3.0")
-               "http-server-backend-hunchentoot" "http-backend-dexador" "usocket"
+               "http-server-backend-hunchentoot" "http-backend-async" "event-backend-libuv" "usocket"
                "rove")
   :pathname "tests"
   :serial t

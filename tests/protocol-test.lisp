@@ -469,7 +469,10 @@
   (gethash "x-test-principal" (getf env :headers)))
 
 (defun %http-call (url who method params)
-  (let ((http-protocol:*http-backend* (http-backend-dexador:make-dexador-backend)))
+  ;; The stack's client: http-backend-async × libuv, one loop per synchronous call.
+  (let ((http-backend-async:*event-backend-maker*
+          (lambda () (event-backend-libuv:make-libuv-backend)))
+        (http-protocol:*http-backend* (http-backend-async:make-async-backend)))
     (rpc-protocol:rpc-call method params
                            :transport (rpc-backend-http:make-http-rpc-transport
                                        :url url
