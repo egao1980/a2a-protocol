@@ -550,17 +550,25 @@
              :code +a2a-error-unsupported-operation+))
           (encode-agent-card card)))))))
 
-(defun serve-a2a (agent &key (transport rpc-protocol:*rpc-transport*))
-  (rpc-protocol:rpc-serve
-   (lambda (method params)
-     (handler-case
-         (dispatch-a2a-method agent method params)
-       (a2a-error (c)
-         (error 'rpc-protocol:rpc-error
-                :message (or (a2a-error-message c) "a2a error")
-                :code (or (a2a-error-code c) rpc-protocol:+internal-error+)
-                :data (a2a-error-data c)))))
-   :transport transport))
+(defun serve-a2a (agent &rest options &key (transport rpc-protocol:*rpc-transport*)
+                  &allow-other-keys)
+  "Serve AGENT's A2A methods with RPC-PROTOCOL:RPC-SERVE on TRANSPORT. Each call
+   runs as the principal the transport authenticated, RPC-PROTOCOL:*RPC-PRINCIPAL*
+   (0.5.0; NIL = anonymous): tasks stay with the caller that created them. Other
+   OPTIONS go to RPC-SERVE and on to the transport, e.g. :PORT and :AUTHENTICATE
+   for rpc-backend-http. *A2A-PRINCIPAL* around the call does not count."
+  (apply #'rpc-protocol:rpc-serve
+         (lambda (method params)
+           (handler-case
+               (dispatch-a2a-method agent method params
+                                    :principal rpc-protocol:*rpc-principal*)
+             (a2a-error (c)
+               (error 'rpc-protocol:rpc-error
+                      :message (or (a2a-error-message c) "a2a error")
+                      :code (or (a2a-error-code c) rpc-protocol:+internal-error+)
+                      :data (a2a-error-data c)))))
+         :transport transport
+         options))
 
 (defmethod fetch-agent-card ((backend a2a-backend) url &key)
   (declare (ignore url))

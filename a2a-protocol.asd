@@ -1,9 +1,9 @@
 (defsystem "a2a-protocol"
-  :version "0.4.0"
+  :version "0.5.0"
   :description "CLOS Agent2Agent protocol for cl-stack (A2A 1.0)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("rpc-protocol" "json-protocol" "json-backend-jzon"
+  :depends-on ((:version "rpc-protocol" "0.3.0") "json-protocol" "json-backend-jzon"
                "secrets-protocol" "crypto-backend-ironclad"
                (:version "concurrency-protocol" "0.1.1"))
   :properties (:cl-repo (:ci (:with ("dissect"))))
@@ -17,7 +17,11 @@
   :in-order-to ((test-op (test-op "a2a-protocol/tests"))))
 
 (defsystem "a2a-protocol/tests"
-  :depends-on ("a2a-protocol" "rpc-backend-inprocess" "rove")
+  :depends-on ("a2a-protocol" "rpc-backend-inprocess"
+               ;; loopback HTTP: serve-a2a with :authenticate (#15)
+               (:version "rpc-backend-http" "0.3.0")
+               "http-server-backend-hunchentoot" "http-backend-async" "event-backend-libuv" "usocket"
+               "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")
