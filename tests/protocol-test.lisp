@@ -405,6 +405,109 @@
                                 agent "GetExtendedAgentCard" (a2a-protocol:json-object)
                                 :principal "alice"))))))
 
+;;; #15: serve-a2a takes the caller from RPC-PROTOCOL:*RPC-PRINCIPAL*, which the
+;;; serving transport binds (rpc-protocol 0.3.0), and passes its options on.
+
+(defun %input-required-agent ()
+  (a2a-protocol:make-a2a-agent
+   :handler (lambda (agent message task &key)
+              (declare (ignore agent message))
+              (setf (a2a-protocol:a2a-task-state task) :input-required)
+              task)))
+
+(defclass authenticating-transport (rpc-protocol:rpc-transport)
+  ((handler :initform nil :accessor served-handler)
+   (options :initform nil :accessor served-options))
+  (:documentation "Records what RPC-SERVE passed; AS-CALLER plays the transport's part."))
+
+(defmethod rpc-protocol:backend-rpc-serve ((transport authenticating-transport) handler
+                                           &rest options &key authenticate)
+  (declare (ignore authenticate))
+  (setf (served-handler transport) handler
+        (served-options transport) options)
+  transport)
+
+(defun %as-caller (transport who method params)
+  "What an authenticating transport does: bind *RPC-PRINCIPAL*, call the handler."
+  (let ((rpc-protocol:*rpc-principal* who))
+    (funcall (served-handler transport) method params)))
+
+(defun %rpc-not-found-p (thunk)
+  (handler-case (progn (funcall thunk) nil)
+    (rpc-protocol:rpc-error (c)
+      (eql a2a-protocol:+a2a-error-task-not-found+ (rpc-protocol:rpc-error-code c)))))
+
+(deftest serve-a2a-scopes-tasks-by-rpc-principal
+  (let* ((tr (make-instance 'authenticating-transport))
+         (authenticate (constantly nil)))
+    (a2a-protocol:serve-a2a (%input-required-agent) :transport tr :authenticate authenticate)
+    (ok (equal (list :authenticate authenticate) (served-options tr))
+        "serve-a2a passes its options to rpc-serve")
+    (let ((a-id (%task-id-of (%as-caller tr "alice" "SendMessage" (%send-params "A"))))
+          (anon-id (%task-id-of (%as-caller tr nil "SendMessage" (%send-params "anon")))))
+      (flet ((total (who)
+               (gethash "totalSize" (%as-caller tr who "ListTasks" (a2a-protocol:json-object)))))
+        (ok (eql 1 (total "alice")))
+        (ok (eql 0 (total "bob")))
+        (ok (eql 1 (total nil)) "anonymous sees only the anonymous task"))
+      (ok (%rpc-not-found-p
+           (lambda () (%as-caller tr "bob" "GetTask" (a2a-protocol:json-object "id" a-id)))))
+      (ok (%rpc-not-found-p
+           (lambda () (%as-caller tr "bob" "CancelTask" (a2a-protocol:json-object "id" a-id)))))
+      (ok (%rpc-not-found-p
+           (lambda () (%as-caller tr nil "GetTask" (a2a-protocol:json-object "id" a-id)))))
+      (ok (%rpc-not-found-p
+           (lambda () (%as-caller tr "alice" "GetTask" (a2a-protocol:json-object "id" anon-id)))))
+      (ok (equal a-id (gethash "id" (%as-caller tr "alice" "GetTask"
+                                                (a2a-protocol:json-object "id" a-id))))))
+    (testing "*a2a-principal* bound around the call does not reach serve-a2a"
+      (let ((a2a-protocol:*a2a-principal* "alice"))
+        (ok (eql 0 (gethash "totalSize" (%as-caller tr "bob" "ListTasks"
+                                                    (a2a-protocol:json-object)))))))))
+
+(defun %header-principal (env)
+  (gethash "x-test-principal" (getf env :headers)))
+
+(defun %http-call (url who method params)
+  (let ((http-protocol:*http-backend* (http-backend-dexador:make-dexador-backend)))
+    (rpc-protocol:rpc-call method params
+                           :transport (rpc-backend-http:make-http-rpc-transport
+                                       :url url
+                                       :headers (and who (list (cons "X-Test-Principal" who)))))))
+
+(deftest serve-a2a-over-loopback-http
+  (http-server-backend-hunchentoot:use-hunchentoot-backend)
+  (let* ((port (let* ((sock (usocket:socket-listen "127.0.0.1" 0 :reuseaddress t))
+                      (port (usocket:get-local-port sock)))
+                 (usocket:socket-close sock)
+                 port))
+         (url (format nil "http://127.0.0.1:~a/a2a" port))
+         (server (a2a-protocol:serve-a2a (%input-required-agent)
+                                         :transport (rpc-backend-http:make-http-rpc-transport)
+                                         :port port :path "/a2a"
+                                         :authenticate #'%header-principal)))
+    (unwind-protect
+         (progn
+           (sleep 0.2)
+           (let ((a-id (%task-id-of (%http-call url "alice" "SendMessage" (%send-params "A"))))
+                 (b-id (%task-id-of (%http-call url "bob" "SendMessage" (%send-params "B")))))
+             (flet ((ids (who)
+                      (map 'list (lambda (task) (gethash "id" task))
+                           (gethash "tasks" (%http-call url who "ListTasks"
+                                                        (a2a-protocol:json-object))))))
+               (ok (equal (list a-id) (ids "alice")))
+               (ok (equal (list b-id) (ids "bob")))
+               (ok (null (ids nil)) "an unauthenticated caller sees no one's tasks"))
+             (ok (%rpc-not-found-p
+                  (lambda () (%http-call url "bob" "GetTask" (a2a-protocol:json-object "id" a-id)))))
+             (ok (%rpc-not-found-p
+                  (lambda () (%http-call url "bob" "CancelTask" (a2a-protocol:json-object "id" a-id)))))
+             (ok (%rpc-not-found-p
+                  (lambda () (%http-call url nil "GetTask" (a2a-protocol:json-object "id" b-id)))))
+             (ok (equal a-id (gethash "id" (%http-call url "alice" "GetTask"
+                                                       (a2a-protocol:json-object "id" a-id)))))))
+      (http-server-protocol:stop server))))
+
 (deftest concurrent-sends-keep-the-store-intact
   (let* ((agent (%echo-agent))
          (threads (loop for i below 8
