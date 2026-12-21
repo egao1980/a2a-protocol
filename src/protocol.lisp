@@ -107,24 +107,22 @@
 (defun %drop-task (agent id)
   "Under the store lock: forget task ID."
   (remhash id (a2a-agent-tasks agent))
-  (remhash id (%a2a-agent-owners agent))
-  (remhash id (%a2a-agent-terminal-at agent)))
+  (remhash id (%a2a-agent-owners agent)))
 
 (defun %drop-expired (agent)
-  "Under the store lock, when the agent has a TASK-TTL: stamp each terminal
-   task the first time the store sees it terminal, and drop those stamped
-   more than TASK-TTL seconds ago."
+  "Under the store lock, when the agent has a TASK-TTL: drop each task that
+   has been terminal more than TASK-TTL seconds, counted from when its status
+   went terminal, accessed or not (#18)."
   (let ((ttl (a2a-agent-task-ttl agent)))
     (when ttl
       (let ((now (get-internal-real-time))
             (limit (* ttl internal-time-units-per-second))
-            (stamps (%a2a-agent-terminal-at agent))
             (expired '()))
         (maphash (lambda (id task)
-                   (when (terminal-state-p (a2a-task-state task))
-                     (let ((seen (gethash id stamps)))
-                       (cond ((null seen) (setf (gethash id stamps) now))
-                             ((> (- now seen) limit) (push id expired))))))
+                   (let ((status (a2a-task-status task)))
+                     (when (and (terminal-state-p (task-status-state status))
+                                (> (- now (%task-status-changed-at status)) limit))
+                       (push id expired))))
                  (a2a-agent-tasks agent))
         (dolist (id expired)
           (%drop-task agent id))))))
@@ -161,9 +159,7 @@
                          (setf full t)
                          (setf (gethash id (%a2a-agent-owners agent)) *a2a-principal*)))
                    (unless full
-                     (setf (gethash id tasks) task)
-                     (when (and (a2a-agent-task-ttl agent) (terminal-state-p (a2a-task-state task)))
-                       (setf (gethash id (%a2a-agent-terminal-at agent)) (get-internal-real-time))))))
+                     (setf (gethash id tasks) task))))
     (when full
       (signal-a2a-error :message "task store is full"
                         :code rpc-protocol:+internal-error+))
