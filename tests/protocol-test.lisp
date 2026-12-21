@@ -583,6 +583,33 @@
                                      agent "ListTasks" (a2a-protocol:json-object))))
         "expired terminal tasks are dropped, the new one stays")))
 
+(deftest task-ttl-counts-from-the-terminal-transition
+  ;; #18: the clock starts when the task goes terminal, not when the store
+  ;; first looks at it. A background task that completes (handler returns a
+  ;; message) and is never read is gone on the first GetTask past the TTL.
+  (let* ((agent (a2a-protocol:make-a2a-agent
+                 :task-ttl 0.2
+                 :handler (lambda (agent message task &key)
+                            (declare (ignore agent task))
+                            message)))
+         (id (%task-id-of (a2a-protocol:dispatch-a2a-method
+                           agent "SendMessage" (%send-params "bg" :return-immediately t)))))
+    (sleep 0.45)
+    (ok (%signals-not-found
+         (lambda ()
+           (a2a-protocol:dispatch-a2a-method
+            agent "GetTask" (a2a-protocol:json-object "id" id))))
+        "completed in the background, never read: expired on first access"))
+  (let* ((agent (a2a-protocol:make-a2a-agent :task-ttl 0.2))
+         (task (a2a-protocol:make-a2a-task :state :working)))
+    (setf (a2a-protocol:a2a-task-state task) :completed)
+    (sleep 0.3)
+    (ok (eql 0 (gethash "totalSize"
+                        (progn (a2a-protocol::%store-task agent task)
+                          (a2a-protocol:dispatch-a2a-method
+                           agent "ListTasks" (a2a-protocol:json-object)))))
+        "a task stored after it has been terminal past the TTL is not kept alive")))
+
 (deftest return-immediately-runs-the-handler-in-the-background
   (let* ((calls 0)
          (agent (a2a-protocol:make-a2a-agent

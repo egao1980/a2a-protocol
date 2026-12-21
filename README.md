@@ -18,7 +18,7 @@ Callers and tasks (0.3.0):
 
 - A binding passes the authenticated caller: `(dispatch-a2a-method agent method params :principal who)` (or binds `*a2a-principal*`). A local `a2a-agent` shows a task only to the principal that created it; any other caller gets task-not-found (GetTask, ListTasks, CancelTask, SubscribeToTask, SendMessage into the task). `GetExtendedAgentCard` needs a non-NIL principal.
 - The task store is locked and capped (`:max-tasks`, default 10 000): when full, the oldest terminal task is dropped; with none, a new task is refused.
-- `:task-ttl` (0.4.0; seconds, default NIL = keep): a terminal task is dropped once it has been terminal that long, on the next access or insert.
+- `:task-ttl` (0.4.0; seconds, default NIL = keep): a terminal task is dropped once it has been terminal that long, on the next access or insert. The clock starts when the task's state goes terminal (0.5.1), read or not.
 - `serve-a2a` (0.5.0) runs each call as `rpc-protocol:*rpc-principal*`, which the serving transport binds from its own `:authenticate` (rpc-protocol 0.3.0, [#10](https://github.com/egao1980/rpc-protocol/issues/10)); its other options go to `rpc-serve` and the transport. `NIL` = anonymous: an unauthenticated caller sees only anonymous tasks. `*a2a-principal*` bound around an in-process call no longer reaches `serve-a2a`; bind `rpc-protocol:*rpc-principal*` instead.
 
   ```lisp
@@ -37,6 +37,7 @@ CI: canned [`cl-repository`](https://github.com/egao1980/cl-repository) (`test-s
 
 ## Changes
 
+- 0.5.1: `:task-ttl` counts from the terminal transition, not from the store's first look; a task completed in the background and never read expires on time (#18).
 - 0.5.0: `serve-a2a` takes the caller from `rpc-protocol:*rpc-principal*` and passes its options to `rpc-serve` (#15). Needs rpc-protocol 0.3.0.
 
 ## License

@@ -203,7 +203,14 @@
 (defclass task-status ()
   ((state :initarg :state :accessor task-status-state :initform :submitted)
    (message :initarg :message :accessor task-status-message :initform nil)
-   (timestamp :initarg :timestamp :accessor task-status-timestamp :initform nil)))
+   (timestamp :initarg :timestamp :accessor task-status-timestamp :initform nil)
+   (changed-at :initform (get-internal-real-time) :reader %task-status-changed-at
+               :documentation "Internal real time the status was made or its state last
+set: when a terminal task became terminal, the start of its TASK-TTL (#18).")))
+
+(defmethod (setf task-status-state) :after (state (status task-status))
+  (declare (ignore state))
+  (setf (slot-value status 'changed-at) (get-internal-real-time)))
 
 (defun iso8601-now ()
   (multiple-value-bind (sec min hour day month year)
@@ -272,7 +279,6 @@
              :documentation "Seconds a terminal task is kept, or NIL (no limit).
    An expired terminal task is dropped on the next access or insert.")
    ;; Task id → internal real time the store first saw the task terminal.
-   (terminal-at :initform (make-hash-table :test 'equal) :reader %a2a-agent-terminal-at)
    (executor :initarg :executor :accessor a2a-agent-executor :initform nil
              :documentation "Function of one thunk that runs a non-blocking
    send's handler off the request. NIL: a new thread (concurrency-protocol).")
