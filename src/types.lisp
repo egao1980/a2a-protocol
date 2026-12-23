@@ -206,11 +206,11 @@
    (timestamp :initarg :timestamp :accessor task-status-timestamp :initform nil)
    (changed-at :initform (get-internal-real-time) :reader %task-status-changed-at
                :documentation "Internal real time the status was made or its state last
-set: when a terminal task became terminal, the start of its TASK-TTL (#18).")))
+changed: when a terminal task became terminal, the start of its TASK-TTL (#18).")))
 
-(defmethod (setf task-status-state) :after (state (status task-status))
-  (declare (ignore state))
-  (setf (slot-value status 'changed-at) (get-internal-real-time)))
+(defmethod (setf task-status-state) :before (state (status task-status))
+  (unless (eq state (task-status-state status))
+    (setf (slot-value status 'changed-at) (get-internal-real-time))))
 
 (defun iso8601-now ()
   (multiple-value-bind (sec min hour day month year)

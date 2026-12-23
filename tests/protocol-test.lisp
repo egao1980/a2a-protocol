@@ -610,6 +610,18 @@
                            agent "ListTasks" (a2a-protocol:json-object)))))
         "a task stored after it has been terminal past the TTL is not kept alive")))
 
+(deftest repeating-a-terminal-state-does-not-renew-ttl
+  (let* ((agent (a2a-protocol:make-a2a-agent :task-ttl 0.2))
+         (task (a2a-protocol:send-message
+                agent (a2a-protocol:make-a2a-message :text "echo")))
+         (id (a2a-protocol:a2a-task-id task)))
+    (ok (eq :completed (a2a-protocol:a2a-task-state task)))
+    ;; Replay a completion before the store has swept the expired task.
+    (sleep 0.3)
+    (setf (a2a-protocol:a2a-task-state task) :completed)
+    (ok (signals (a2a-protocol:get-task agent id)
+                 'a2a-protocol:a2a-task-not-found))))
+
 (deftest return-immediately-runs-the-handler-in-the-background
   (let* ((calls 0)
          (agent (a2a-protocol:make-a2a-agent
