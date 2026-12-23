@@ -1,5 +1,5 @@
 (defsystem "a2a-protocol"
-  :version "0.5.1"
+  :version "0.5.2"
   :description "CLOS Agent2Agent protocol for cl-stack (A2A 1.0)"
   :author "Nikolai Matiushev"
   :license "MIT"
