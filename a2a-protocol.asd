@@ -21,7 +21,8 @@
                ;; loopback HTTP: serve-a2a with :authenticate (#15)
                (:version "rpc-backend-http" "0.3.0")
                "http-server-backend-hunchentoot" "http-backend-async" "event-backend-libuv" "usocket"
-               "rove")
+               (:version "rove" "0.15.1")
+               (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
