@@ -148,7 +148,18 @@
    #:a2a-agent-max-tasks
    #:a2a-agent-executor
    #:a2a-agent-max-running
-   #:a2a-agent-task-ttl)
+   #:a2a-agent-task-ttl
+   #:retry
+   #:a2a-transport-error
+   #:a2a-retryable-p
+   #:a2a-retry-policy
+   #:a2a-retry-policy-max-attempts
+   #:a2a-retry-policy-delay
+   #:a2a-retry-policy-retryable-p
+   #:make-a2a-retry-policy
+   #:*a2a-retry-policy*
+   #:call-with-auto-retry
+   #:a2a-backend-retryable-p)
   (:documentation
    "A2A 1.0 CLOS protocol. JSON-RPC methods are PascalCase (SendMessage, …);
     slash aliases (message/send, …) are accepted on dispatch."))
