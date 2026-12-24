@@ -3,48 +3,73 @@
 ;;; A2A 1.0. JSON-RPC via rpc-protocol — do not invent a second codec.
 ;;; Methods: PascalCase (SendMessage, …). Slash aliases accepted on dispatch.
 
-(defgeneric fetch-agent-card (backend url &key))
-(defgeneric serve-agent-card (backend card &key))
-(defgeneric send-message (backend message &key task-id blocking))
-(defgeneric stream-message (backend message &key on-event))
-(defgeneric get-task (backend task-id &key history-length))
-(defgeneric list-tasks (backend &key context-id status page-size page-token
-                                  history-length include-artifacts
-                                  status-timestamp-after))
-(defgeneric cancel-task (backend task-id &key))
-(defgeneric resubscribe-task (backend task-id &key on-event))
+(defgeneric a2a-backend-retryable-p (backend)
+  (:documentation
+   "True when an operation on BACKEND may be called again after an error, so
+    it gets the RETRY restart. True for a transport adapter (the request may
+    not have arrived); false for the in-memory A2A-AGENT, where a second call
+    runs the agent's handler a second time.")
+  (:method ((backend a2a-backend)) t)
+  (:method ((backend a2a-agent)) nil))
 
-(defmethod fetch-agent-card :around (backend url &rest args)
-  (declare (ignore backend url args))
-  (with-a2a-restarts (call-next-method)))
+(defmacro define-a2a-operation (name lambda-list documentation)
+  "One protocol operation, so the eight cannot drift: the generic function
+   NAME with its DOCUMENTATION, the restart wrapper on A2A-BACKEND (USE-VALUE
+   always, RETRY when A2A-BACKEND-RETRYABLE-P) and the default method that
+   signals 'not implemented'. LAMBDA-LIST is (BACKEND required* &KEY key*)."
+  (let* ((keys (member '&key lambda-list))
+         (required (rest (ldiff lambda-list keys)))
+         (backend (first lambda-list)))
+    `(progn
+       (defgeneric ,name ,lambda-list
+         (:documentation ,documentation))
+       (defmethod ,name :around ((,backend a2a-backend) ,@required &rest args)
+         (declare (ignore ,@required args))
+         (call-with-a2a-restarts (lambda () (call-next-method))
+                                 :retry (a2a-backend-retryable-p ,backend)))
+       (defmethod ,name ((,backend a2a-backend) ,@required ,@keys)
+         (declare (ignore ,@required ,@(rest keys)))
+         (signal-a2a-error
+          :message ,(format nil "~(~a~) not implemented" name))))))
 
-(defmethod serve-agent-card :around (backend card &rest args)
-  (declare (ignore backend card args))
-  (with-a2a-restarts (call-next-method)))
+(define-a2a-operation fetch-agent-card (backend url &key)
+  "The agent card served at URL (its well-known path is added when URL has
+   none). Returns an AGENT-CARD.")
 
-(defmethod send-message :around (backend message &rest args)
-  (declare (ignore backend message args))
-  (with-a2a-restarts (call-next-method)))
+(define-a2a-operation serve-agent-card (backend card &key)
+  "Make CARD the agent card BACKEND serves. Returns CARD.")
 
-(defmethod stream-message :around (backend message &rest args)
-  (declare (ignore backend message args))
-  (with-a2a-restarts (call-next-method)))
+(define-a2a-operation send-message (backend message &key task-id blocking)
+  "Send MESSAGE (an A2A-MESSAGE) to the agent; TASK-ID continues that task.
+   Returns the agent's A2A-TASK or A2A-MESSAGE. BLOCKING true waits for the
+   handler; false (the wire's returnImmediately) returns the submitted task at
+   once and the handler runs in the background: poll GET-TASK.")
 
-(defmethod get-task :around (backend task-id &rest args)
-  (declare (ignore backend task-id args))
-  (with-a2a-restarts (call-next-method)))
+(define-a2a-operation stream-message (backend message &key on-event)
+  "Send MESSAGE and receive the agent's stream events. ON-EVENT, a function
+   of one event, is called for each; returns an A2A-STREAM-RESULT of them all.
+   Signals A2A-UNSUPPORTED when the agent does not stream.")
 
-(defmethod list-tasks :around (backend &rest args)
-  (declare (ignore backend args))
-  (with-a2a-restarts (call-next-method)))
+(define-a2a-operation get-task (backend task-id &key history-length)
+  "The A2A-TASK with id TASK-ID, its history cut to the last HISTORY-LENGTH
+   messages when given. Signals A2A-TASK-NOT-FOUND for an unknown task and for
+   another caller's.")
 
-(defmethod cancel-task :around (backend task-id &rest args)
-  (declare (ignore backend task-id args))
-  (with-a2a-restarts (call-next-method)))
+(define-a2a-operation list-tasks (backend &key context-id status page-size page-token
+                                          history-length include-artifacts
+                                          status-timestamp-after)
+  "One page of the caller's tasks, latest status first, filtered by
+   CONTEXT-ID, STATUS (a state keyword) and STATUS-TIMESTAMP-AFTER; PAGE-SIZE
+   tasks from PAGE-TOKEN. The local agent returns a plist: :TASKS :PAGE-SIZE
+   :TOTAL-SIZE :NEXT-PAGE-TOKEN.")
 
-(defmethod resubscribe-task :around (backend task-id &rest args)
-  (declare (ignore backend task-id args))
-  (with-a2a-restarts (call-next-method)))
+(define-a2a-operation cancel-task (backend task-id &key)
+  "Cancel the task TASK-ID and return it. Signals A2A-TASK-NOT-CANCELABLE for
+   a task already in a terminal state, A2A-TASK-NOT-FOUND for an unknown one.")
+
+(define-a2a-operation resubscribe-task (backend task-id &key on-event)
+  "Attach again to the event stream of the task TASK-ID. ON-EVENT and the
+   result are as for STREAM-MESSAGE.")
 
 (defun %ensure-backend (&optional (backend *a2a-backend*))
   (or backend
@@ -211,8 +236,9 @@
 
 (defun %run-handler-into-task (agent message task)
   "Background half of a non-blocking send: TASK goes working, then to the
-   handler's result; any error leaves it failed. A task canceled before the
-   run starts is left alone."
+   handler's result. Nobody waits for this call, so any error ends here: it
+   is reported with WARN and TASK goes failed, its status message the
+   condition's text. A task canceled before the run starts is left alone."
   (unless (terminal-state-p (a2a-task-state task))
     (handler-case
         (progn
@@ -223,8 +249,10 @@
               ((typep result 'a2a-message)
                (%set-task-state task :completed :message result))
               (t (%set-task-state task :failed)))))
-      (error ()
-        (%set-task-state task :failed)))))
+      (error (condition)
+        (%fail-task task condition)
+        (warn "A2A task ~a failed in the background: ~a"
+              (a2a-task-id task) condition)))))
 
 (defun %reserve-runner (agent)
   "Count one more default-executor thread, or refuse past MAX-RUNNING."
@@ -280,9 +308,36 @@
                  :parts (list (make-text-part text)))))
     task))
 
+(defun %fail-task (task condition)
+  "TASK goes failed; its status message (role agent) is CONDITION's text."
+  (%set-task-state
+   task :failed
+   :message (make-a2a-message :role :agent
+                              :task-id (a2a-task-id task)
+                              :context-id (a2a-task-context-id task)
+                              :text (princ-to-string condition))))
+
 (defun %run-handler (agent message task)
-  (let ((fn (or (a2a-agent-handler agent) #'default-echo-handler)))
-    (funcall fn agent message task)))
+  "Call AGENT's handler. USE-VALUE supplies a result in its place. An error
+   that leaves the call (nobody handled it) marks TASK failed, its status
+   message the condition's text, and keeps propagating. An A2A-ERROR is the
+   handler's answer to the caller, not a crash: TASK is left as it is."
+  (let ((fn (or (a2a-agent-handler agent) #'default-echo-handler))
+        (failure nil)
+        (returned nil))
+    (unwind-protect
+         (multiple-value-prog1
+             (handler-bind ((error (lambda (condition)
+                                     (unless (typep condition 'a2a-error)
+                                       (setf failure condition)))))
+               (restart-case (funcall fn agent message task)
+                 (use-value (value)
+                   :report "Use a value as the handler's result"
+                   :interactive %read-replacement
+                   value)))
+           (setf returned t))
+      (when (and failure (not returned))
+        (%fail-task task failure)))))
 
 (defun %history-length (params)
   (let ((cfg (param params "configuration")))
@@ -565,39 +620,3 @@
                       :data (a2a-error-data c)))))
          :transport transport
          options))
-
-(defmethod fetch-agent-card ((backend a2a-backend) url &key)
-  (declare (ignore url))
-  (signal-a2a-error :message "fetch-agent-card not implemented"))
-
-(defmethod serve-agent-card ((backend a2a-backend) card &key)
-  (declare (ignore card))
-  (signal-a2a-error :message "serve-agent-card not implemented"))
-
-(defmethod send-message ((backend a2a-backend) message &key task-id blocking)
-  (declare (ignore message task-id blocking))
-  (signal-a2a-error :message "send-message not implemented"))
-
-(defmethod stream-message ((backend a2a-backend) message &key on-event)
-  (declare (ignore message on-event))
-  (signal-a2a-error :message "stream-message not implemented"))
-
-(defmethod get-task ((backend a2a-backend) task-id &key history-length)
-  (declare (ignore task-id history-length))
-  (signal-a2a-error :message "get-task not implemented"))
-
-(defmethod list-tasks ((backend a2a-backend) &key context-id status page-size
-                                               page-token history-length
-                                               include-artifacts
-                                               status-timestamp-after)
-  (declare (ignore context-id status page-size page-token history-length
-                   include-artifacts status-timestamp-after))
-  (signal-a2a-error :message "list-tasks not implemented"))
-
-(defmethod cancel-task ((backend a2a-backend) task-id &key)
-  (declare (ignore task-id))
-  (signal-a2a-error :message "cancel-task not implemented"))
-
-(defmethod resubscribe-task ((backend a2a-backend) task-id &key on-event)
-  (declare (ignore task-id on-event))
-  (signal-a2a-error :message "resubscribe-task not implemented"))
