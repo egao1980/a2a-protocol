@@ -29,8 +29,8 @@
  (:system "cffi" :version "0.24.1.99.1" :index-digest
   "sha256:6d09964a586dcb6d310d42417298ad6cb635323e2060132772977eb5b0729e0a"
   :registry "https://ghcr.io")
- (:system "cffi-grovel" :version "0.24.1.98" :index-digest
-  "sha256:78cd5feb8d39f64ba8779d39d99d37c94a68c52fc564bbd4209ff24035682498"
+ (:system "cffi-grovel" :version "0.24.1.99.1" :index-digest
+  "sha256:783f46c82149c5b4867c8642806aeee90de4a654b3c38c57d33daa1f49ce8f44"
   :registry "https://ghcr.io")
  (:system "chipz" :version "0.8.5" :index-digest
   "sha256:f4cb31e6516ea08c0c62703b7a70f4d709a07cb53be88a01bf0bc50e3b5fbdc8"
@@ -239,8 +239,8 @@
  (:system "salza2" :version "2.1" :index-digest
   "sha256:fd2ad51e3ead3b3e0e886a288659776eca7e8281bd66f36d6aff753df44827c9"
   :registry "https://ghcr.io")
- (:system "schema-protocol" :version "0.3.6" :index-digest
-  "sha256:350b9438d261440f1893fcd1078d0f01ce1d77cca806f9ea038fa1f8bbd8789c"
+ (:system "schema-protocol" :version "0.7.0" :index-digest
+  "sha256:490e2e9ac58fdbecd70e076f7cf925a249e79a9b0c78c7ff1e601af8b4e93548"
   :registry "https://ghcr.io")
  (:system "secrets-protocol" :version "0.2.0" :index-digest
   "sha256:f4fa62eac8cc4a8c20d18a0b719ecc2cea3411ea6a7fa9cfcfbdcf1ec14078e7"
@@ -299,4 +299,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("a2a-protocol.asd"
-   "sha256:5663c95d321cf86adb0340556e26d9d351e0189e51b4fbaaed32e22b3b8095b9")))
+   "sha256:72edece3c71041399ed799849a85ce05154fb3a8ac8099bc06d5652bba074b36")))

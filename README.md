@@ -67,6 +67,10 @@ CI: canned [`cl-repository`](https://github.com/egao1980/cl-repository) (`test-s
 
 ## Changes
 
+- 0.8.2 (#39):
+  - depends on `schema-protocol` 0.7.0: `dump-field` methods and `(:nil-is-absent t)` replace the list-to-vector pass, the `:dump nil` / `:compute` pairs and the closer-mop hook; the wire is unchanged
+  - no `closer-mop` dependency
+  - an `agent-card` made without interfaces gets one at its root url (or localhost) at `make-instance`
 - 0.8.1:
   - README and `a2a-part` docstring: own part classes are `defschema` subclasses (#41)
   - tests use exports only (#38)

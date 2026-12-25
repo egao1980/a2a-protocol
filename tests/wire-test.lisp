@@ -211,6 +211,20 @@
     (ok (equalp #("t0") (gethash "referenceTaskIds" (a2a-protocol:encode-message m))))
     (ok (equal "hi" (a2a-protocol:message-text m)))))
 
+(deftest nil-in-an-optional-slot-is-absent
+  (testing "#39: NIL written to an optional slot is left off the wire; the reader gives NIL"
+    (let ((m (a2a-protocol:make-a2a-message :message-id "m1" :context-id "c1" :text "hi")))
+      (setf (a2a-protocol:a2a-message-context-id m) nil)
+      (ok (null (a2a-protocol:a2a-message-context-id m)))
+      (ok (not (nth-value 1 (gethash "contextId" (a2a-protocol:encode-message m)))))))
+  (testing "#39: a card made without interfaces gets one at its root url"
+    (let* ((card (make-instance 'a2a-protocol:agent-card :url "http://agent.test/"))
+           (ifaces (gethash "supportedInterfaces" (a2a-protocol:encode-agent-card card))))
+      (ok (= 1 (length ifaces)))
+      (ok (equal "http://agent.test/" (gethash "url" (aref ifaces 0))))))
+  (testing "#39: the part docstring is on the class"
+    (ok (search "A2A-TEXT-PART" (documentation 'a2a-protocol:a2a-part 'type)))))
+
 ;;; --- one error table -----------------------------------------------------
 
 (deftest-parametrize error-table-maps-code-reason-class
