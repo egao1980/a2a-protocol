@@ -737,3 +737,24 @@
                  (a2a-protocol:json-object "id" "t-1"))))
     (ok (equal "t-1" (gethash "id" result)))
     (ok (equal "from-the-method" (gethash "contextId" result)))))
+
+;;; #30: a wrong-typed param is invalid-params, not a type error.
+(deftest-parametrize wrong-typed-params-are-invalid-params
+    ((method params)
+     ("ListTasks" (a2a-protocol:json-object "pageSize" "ten"))
+     ("ListTasks" (a2a-protocol:json-object "statusTimestampAfter" 5))
+     ("ListTasks" (a2a-protocol:json-object "historyLength" "x"))
+     ("ListTasks" (a2a-protocol:json-object "historyLength" -1))
+     ("ListTasks" (a2a-protocol:json-object "pageToken" "abc"))
+     ("ListTasks" (a2a-protocol:json-object "contextId" 7))
+     ("GetTask" (a2a-protocol:json-object "id" "t" "historyLength" "x"))
+     ("GetTask" (a2a-protocol:json-object "id" "t" "historyLength" -1))
+     ("GetTask" (a2a-protocol:json-object "id" 42))
+     ("ListTasks" (vector 1 2))
+     ("ListTasks" "params"))
+  (let ((code (handler-case
+                  (progn (a2a-protocol:dispatch-a2a-method (%echo-agent) method params)
+                    :no-error)
+                (a2a-protocol:a2a-error (c) (a2a-protocol:a2a-error-code c))
+                (error (c) (type-of c)))))
+    (ok (eql rpc-protocol:+invalid-params+ code) (format nil "~a: ~s" method code))))

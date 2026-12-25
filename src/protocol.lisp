@@ -79,7 +79,18 @@
   (cond
     ((hash-table-p params) params)
     ((null params) (json-object))
-    (t (json-object))))
+    (t (signal-a2a-error :message "params must be an object"
+                         :code rpc-protocol:+invalid-params+))))
+
+(defun %param (params key type)
+  "KEY's value in PARAMS when it is of TYPE, NIL when absent; anything else
+   is invalid-params naming KEY (#30)."
+  (let ((value (param params key)))
+    (if (or (null value) (typep value type))
+        value
+        (signal-a2a-error
+         :message (format nil "~a must be of type ~(~s~), got ~s" key type value)
+         :code rpc-protocol:+invalid-params+))))
 
 (defun %canonical-method (method)
   (cond
@@ -312,7 +323,7 @@
               (%release-runner agent)))))))
 
 (defun %require-task-id (params)
-  (or (param params "id")
+  (or (%param params "id" 'string)
       (signal-a2a-error :message "missing task id"
                         :code rpc-protocol:+invalid-params+)))
 
@@ -359,8 +370,9 @@
 
 (defun %history-length (params)
   (let ((cfg (param params "configuration")))
-    (or (param params "historyLength")
-        (param cfg "historyLength"))))
+    (or (%param params "historyLength" '(integer 0))
+        (and (hash-table-p cfg)
+             (%param cfg "historyLength" '(integer 0))))))
 
 (defun %return-immediately (params blocking)
   (let ((cfg (param params "configuration")))
@@ -469,6 +481,7 @@
                 :code +a2a-error-invalid-agent-response+))))))
 
 (defmethod get-task ((agent a2a-agent) task-id &key history-length)
+  (check-type history-length (or null (integer 0)))
   ;; Copy history slice without mutating stored task.
   (%apply-history-length (%copy-task (%find-task agent task-id)) history-length))
 
@@ -479,6 +492,8 @@
                                            history-length include-artifacts
                                            status-timestamp-after)
   (declare (ignore include-artifacts))
+  (check-type page-size (or null integer))
+  (check-type history-length (or null (integer 0)))
   (let* ((all (loop for task in (%owned-tasks agent)
                     when (and (or (null context-id)
                                   (equal context-id (a2a-task-context-id task)))
@@ -584,19 +599,24 @@
         (encode-task (get-task agent (%require-task-id params)
                                :history-length (%history-length params))))
        (:list-tasks
-        (let ((status (let ((s (param params "status")))
+        (let ((status (let ((s (%param params "status" 'string)))
                         (when s (task-state-from-wire s))))
               (history-length (%history-length params))
-              (include-artifacts (and (param params "includeArtifacts") t)))
+              (include-artifacts (and (param params "includeArtifacts") t))
+              (page-token (%param params "pageToken" 'string)))
+          (when (and page-token (plusp (length page-token))
+                     (not (every #'digit-char-p page-token)))
+            (signal-a2a-error :message (format nil "pageToken ~s is not valid" page-token)
+                              :code rpc-protocol:+invalid-params+))
           (%encode-list-result
            (list-tasks agent
-                       :context-id (param params "contextId")
+                       :context-id (%param params "contextId" 'string)
                        :status status
-                       :page-size (param params "pageSize")
-                       :page-token (param params "pageToken")
+                       :page-size (%param params "pageSize" 'integer)
+                       :page-token page-token
                        :history-length history-length
                        :include-artifacts include-artifacts
-                       :status-timestamp-after (param params "statusTimestampAfter"))
+                       :status-timestamp-after (%param params "statusTimestampAfter" 'string))
            include-artifacts
            history-length)))
        (:cancel-task
