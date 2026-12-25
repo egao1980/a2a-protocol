@@ -278,7 +278,8 @@ changed: when a terminal task became terminal, the start of its TASK-TTL (#18)."
    (task-ttl :initarg :task-ttl :accessor a2a-agent-task-ttl :initform nil
              :documentation "Seconds a terminal task is kept, or NIL (no limit).
    An expired terminal task is dropped on the next access or insert.")
-   ;; Task id → internal real time the store first saw the task terminal.
+   ;; Internal real time of the last full TTL sweep (#19).
+   (swept-at :initform (get-internal-real-time) :accessor %a2a-agent-swept-at)
    (executor :initarg :executor :accessor a2a-agent-executor :initform nil
              :documentation "Function of one thunk that runs a non-blocking
    send's handler off the request. NIL: a new thread (concurrency-protocol).")

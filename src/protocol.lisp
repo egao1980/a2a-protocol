@@ -134,20 +134,30 @@
   (remhash id (a2a-agent-tasks agent))
   (remhash id (%a2a-agent-owners agent)))
 
+(defun %task-expired-p (agent task now)
+  "True when TASK has been terminal more than AGENT's TASK-TTL seconds at
+   internal real time NOW, counted from when its status went terminal."
+  (let ((ttl (a2a-agent-task-ttl agent))
+        (status (a2a-task-status task)))
+    (and ttl
+         (terminal-state-p (task-status-state status))
+         (> (- now (%task-status-changed-at status))
+            (* ttl internal-time-units-per-second)))))
+
 (defun %drop-expired (agent)
-  "Under the store lock, when the agent has a TASK-TTL: drop each task that
-   has been terminal more than TASK-TTL seconds, counted from when its status
-   went terminal, accessed or not (#18)."
-  (let ((ttl (a2a-agent-task-ttl agent)))
-    (when ttl
-      (let ((now (get-internal-real-time))
-            (limit (* ttl internal-time-units-per-second))
-            (expired '()))
+  "Under the store lock, when the agent has a TASK-TTL: drop each expired
+   task (#18). The full scan runs at most once per TASK-TTL (#19); lookups
+   check their own task with %TASK-EXPIRED-P."
+  (let ((ttl (a2a-agent-task-ttl agent))
+        (now (get-internal-real-time)))
+    (when (and ttl
+               (>= (- now (%a2a-agent-swept-at agent))
+                   (* ttl internal-time-units-per-second)))
+      (setf (%a2a-agent-swept-at agent) now)
+      (let ((expired '()))
         (maphash (lambda (id task)
-                   (let ((status (a2a-task-status task)))
-                     (when (and (terminal-state-p (task-status-state status))
-                                (> (- now (%task-status-changed-at status)) limit))
-                       (push id expired))))
+                   (when (%task-expired-p agent task now)
+                     (push id expired)))
                  (a2a-agent-tasks agent))
         (dolist (id expired)
           (%drop-task agent id))))))
@@ -196,26 +206,34 @@
   (let ((task nil)
         (visible nil))
     (%with-store (agent)
-                 (%drop-expired agent)
-                 (multiple-value-bind (found present) (gethash task-id (a2a-agent-tasks agent))
-                   (when (and present
-                              (equal (gethash task-id (%a2a-agent-owners agent))
-                                     *a2a-principal*))
-                     (setf task found
-                           visible t))))
+      (multiple-value-bind (found present) (gethash task-id (a2a-agent-tasks agent))
+        (when (and present
+                   (%task-expired-p agent found (get-internal-real-time)))
+          (%drop-task agent task-id)
+          (setf present nil))
+        (when (and present
+                   (equal (gethash task-id (%a2a-agent-owners agent))
+                          *a2a-principal*))
+          (setf task found
+                visible t))))
     (or (and visible task)
         (signal-a2a-error
          :message (format nil "task ~s not found" task-id)
          :code +a2a-error-task-not-found+))))
 
 (defun %owned-tasks (agent)
-  (let ((out nil))
+  (let ((out nil)
+        (expired nil)
+        (now (get-internal-real-time)))
     (%with-store (agent)
-                 (%drop-expired agent)
-                 (maphash (lambda (id task)
-                            (when (equal (gethash id (%a2a-agent-owners agent)) *a2a-principal*)
-                              (push task out)))
-                          (a2a-agent-tasks agent)))
+      (maphash (lambda (id task)
+                 (cond ((%task-expired-p agent task now)
+                        (push id expired))
+                       ((equal (gethash id (%a2a-agent-owners agent)) *a2a-principal*)
+                        (push task out))))
+               (a2a-agent-tasks agent))
+      (dolist (id expired)
+        (%drop-task agent id)))
     out))
 
 (defun %copy-task (task)

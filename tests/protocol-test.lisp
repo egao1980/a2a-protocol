@@ -622,6 +622,23 @@
     (ok (signals (a2a-protocol:get-task agent id)
                  'a2a-protocol:a2a-task-not-found))))
 
+;;; #19: under a TTL, GetTask does not walk the whole store.
+(defun %get-task-seconds (store-size)
+  (let* ((agent (a2a-protocol:make-a2a-agent :task-ttl 600 :max-tasks nil))
+         (id (a2a-protocol:a2a-task-id
+              (a2a-protocol:send-message agent (a2a-protocol:make-a2a-message :text "x")))))
+    (loop repeat (1- store-size)
+          do (a2a-protocol:send-message agent (a2a-protocol:make-a2a-message :text "x")))
+    (let ((start (get-internal-real-time)))
+      (loop repeat 2000 do (a2a-protocol:get-task agent id))
+      (/ (- (get-internal-real-time) start) internal-time-units-per-second 1.0))))
+
+(deftest task-ttl-get-task-does-not-scan-the-store
+  (let ((small (%get-task-seconds 10))
+        (large (%get-task-seconds 20000)))
+    (ok (< large (+ (* 20 small) 0.05))
+        (format nil "2000 GetTask: ~,3fs on 20000 tasks, ~,3fs on 10" large small))))
+
 (deftest return-immediately-runs-the-handler-in-the-background
   (let* ((calls 0)
          (agent (a2a-protocol:make-a2a-agent
