@@ -48,6 +48,19 @@ Restarts and retry (0.6.0):
 - Agent cards carry `securitySchemes` / `security` (`:security-schemes`, `:security`).
 - Role and task-state strings from the wire are matched by name, never interned.
 
+Own part classes (0.8.0):
+
+- Parts are `stack-schema:defschema` classes. Subclass them with `defschema`: `defclass` signals `INVALID-SUPERCLASS` (a schema class cannot have a `standard-class` subclass).
+- The inherited `encode-part` writes the new slots too; add an `encode-part` method for another wire shape. `decode-part` still returns the built-in classes.
+
+  ```lisp
+  (stack-schema:defschema my-part (a2a-protocol:a2a-text-part)
+    (lang string :optional t :accessor my-part-lang))
+
+  (a2a-protocol:encode-part (make-instance 'my-part :text "hi" :lang "en"))
+  ;; => {"text": "hi", "lang": "en"}
+  ```
+
 Part of [cl-stack](https://github.com/egao1980/cl-stack) agent-wire ([brief](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/a2a.md)). Tracks [#186](https://github.com/egao1980/cl-stack/issues/186).
 
 CI: canned [`cl-repository`](https://github.com/egao1980/cl-repository) (`test-system.yml` / `setup-client` + `ci`). Deps from `ghcr.io/egao1980/cl-systems`.

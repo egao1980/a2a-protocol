@@ -156,6 +156,12 @@
   (media-type string :optional t :aliases ("mimeType") :accessor a2a-part-media-type)
   (metadata t :optional t :accessor a2a-part-metadata))
 
+(setf (documentation 'a2a-part 'type)
+      "A message or artifact part: A2A-TEXT-PART, A2A-FILE-PART or A2A-DATA-PART.
+   These are STACK-SCHEMA:DEFSCHEMA classes: define a subclass with DEFSCHEMA,
+   not DEFCLASS (that signals INVALID-SUPERCLASS). ENCODE-PART is inherited;
+   add a method for another wire shape.")
+
 ;;; A part is exactly one kind. Readers of the other kinds answer NIL.
 
 (defgeneric a2a-part-text (part) (:method ((part a2a-part)) nil))

@@ -835,3 +835,18 @@
                         "statusTimestampAfter" (%rfc3339-in-plus-one unix))))))
       (ok (eql 1 (after (- now 60))) "a minute before, at +01:00: listed")
       (ok (eql 0 (after (+ now 60))) "a minute after, at +01:00: not listed"))))
+
+;;; #41: an own part class is a DEFSCHEMA subclass.
+(stack-schema:defschema lang-part (a2a-protocol:a2a-text-part)
+  (lang string :optional t :accessor lang-part-lang))
+
+(deftest own-part-class-is-a-defschema-subclass
+  (ok (signals (eval '(defclass standard-lang-part (a2a-protocol:a2a-text-part) ())))
+      "defclass on a part class is refused")
+  (let* ((part (make-instance 'lang-part :text "hi" :lang "en"))
+         (wire (a2a-protocol:encode-part part)))
+    (ok (typep part 'a2a-protocol:a2a-part))
+    (ok (equal "hi" (gethash "text" wire)))
+    (ok (equal "en" (gethash "lang" wire)) "the inherited encode-part writes the new slot")
+    (ok (typep (a2a-protocol:decode-part wire) 'a2a-protocol:a2a-text-part)
+        "decode-part returns the built-in class")))
