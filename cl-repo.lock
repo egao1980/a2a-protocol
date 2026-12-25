@@ -299,4 +299,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("a2a-protocol.asd"
-   "sha256:1d00a409e356a86ba15f931c749f7cc959e7053067208a112f278776c5102136")))
+   "sha256:5663c95d321cf86adb0340556e26d9d351e0189e51b4fbaaed32e22b3b8095b9")))

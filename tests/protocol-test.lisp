@@ -602,14 +602,19 @@
            (a2a-protocol:dispatch-a2a-method
             agent "GetTask" (a2a-protocol:json-object "id" id))))
         "completed in the background, never read: expired on first access"))
-  (let* ((agent (a2a-protocol:make-a2a-agent :task-ttl 0.2))
-         (task (a2a-protocol:make-a2a-task :state :working)))
-    (setf (a2a-protocol:a2a-task-state task) :completed)
+  (let* ((late (a2a-protocol:make-a2a-task :state :working))
+         (agent (a2a-protocol:make-a2a-agent
+                 :task-ttl 0.2
+                 :handler (lambda (agent message task &key)
+                            (declare (ignore agent message task))
+                            late))))
+    ;; The handler returns a task of its own that went terminal past the TTL
+    ;; before the agent stores it.
+    (setf (a2a-protocol:a2a-task-state late) :completed)
     (sleep 0.3)
-    (ok (eql 0 (gethash "totalSize"
-                        (progn (a2a-protocol::%store-task agent task)
-                          (a2a-protocol:dispatch-a2a-method
-                           agent "ListTasks" (a2a-protocol:json-object)))))
+    (a2a-protocol:send-message agent (a2a-protocol:make-a2a-message :text "late"))
+    (ok (signals (a2a-protocol:get-task agent (a2a-protocol:a2a-task-id late))
+                 'a2a-protocol:a2a-task-not-found)
         "a task stored after it has been terminal past the TTL is not kept alive")))
 
 (deftest repeating-a-terminal-state-does-not-renew-ttl
@@ -830,3 +835,18 @@
                         "statusTimestampAfter" (%rfc3339-in-plus-one unix))))))
       (ok (eql 1 (after (- now 60))) "a minute before, at +01:00: listed")
       (ok (eql 0 (after (+ now 60))) "a minute after, at +01:00: not listed"))))
+
+;;; #41: an own part class is a DEFSCHEMA subclass.
+(stack-schema:defschema lang-part (a2a-protocol:a2a-text-part)
+  (lang string :optional t :accessor lang-part-lang))
+
+(deftest own-part-class-is-a-defschema-subclass
+  (ok (signals (eval '(defclass standard-lang-part (a2a-protocol:a2a-text-part) ())))
+      "defclass on a part class is refused")
+  (let* ((part (make-instance 'lang-part :text "hi" :lang "en"))
+         (wire (a2a-protocol:encode-part part)))
+    (ok (typep part 'a2a-protocol:a2a-part))
+    (ok (equal "hi" (gethash "text" wire)))
+    (ok (equal "en" (gethash "lang" wire)) "the inherited encode-part writes the new slot")
+    (ok (typep (a2a-protocol:decode-part wire) 'a2a-protocol:a2a-text-part)
+        "decode-part returns the built-in class")))
