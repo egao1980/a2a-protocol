@@ -373,16 +373,18 @@
   (let* ((existing-id (a2a-message-task-id message))
          (task (if existing-id
                    (let ((found (%find-task agent existing-id)))
-                     (when (terminal-state-p (a2a-task-state found))
-                       (signal-a2a-error
-                              :message "task is in a terminal state"
-                              :code +a2a-error-unsupported-operation+))
+                     ;; Params first: a wrong contextId is invalid-params
+                     ;; whatever state the task is in (#25).
                      (let ((msg-ctx (a2a-message-context-id message))
                            (task-ctx (a2a-task-context-id found)))
                        (when (and msg-ctx task-ctx (not (equal msg-ctx task-ctx)))
                          (signal-a2a-error
-                                :message "contextId does not match task"
-                                :code rpc-protocol:+invalid-params+)))
+                          :message "contextId does not match task"
+                          :code rpc-protocol:+invalid-params+)))
+                     (when (terminal-state-p (a2a-task-state found))
+                       (signal-a2a-error
+                        :message "task is in a terminal state"
+                        :code +a2a-error-unsupported-operation+))
                      found)
                    (make-a2a-task
                     :context-id (or (a2a-message-context-id message)

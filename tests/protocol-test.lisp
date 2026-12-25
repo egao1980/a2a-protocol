@@ -300,10 +300,12 @@
         (ok (not (equal first-id second-id)))
         (ok (equal "" (gethash "nextPageToken" page2)))))))
 
-(deftest context-id-mismatch
-  (let* ((agent (%echo-agent))
+(deftest-parametrize context-id-mismatch
+    ((agent-fn) ('%input-required-agent) ('%echo-agent))
+  ;; Echo: the task may be terminal by the second send; still invalid-params (#25).
+  (let* ((agent (funcall agent-fn))
          (task (a2a-protocol:send-message
-                agent (a2a-protocol:make-a2a-message :text "keep") :blocking nil)))
+                agent (a2a-protocol:make-a2a-message :text "keep"))))
     (handler-case
         (progn
           (a2a-protocol:send-message
