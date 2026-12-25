@@ -263,23 +263,45 @@
   "Replace TASK's status object (snapshots keep theirs)."
   (setf (a2a-task-status task) (make-task-status state :message message)))
 
+(defun %transition-task (agent task state &key message)
+  "Under the store lock: TASK goes to STATE unless it is terminal already; a
+   terminal state is final (#29). True when the transition applied."
+  (%with-store (agent)
+    (unless (terminal-state-p (a2a-task-state task))
+      (%set-task-state task state :message message)
+      t)))
+
+(defun %commit-task (agent result)
+  "Store RESULT, the task a handler returned. When the stored task of that id
+   went terminal meanwhile (a cancel), that one stays (#29). Returns the
+   stored task."
+  (let ((id (a2a-task-id result))
+        (present nil)
+        (kept nil))
+    (%with-store (agent)
+      (multiple-value-bind (live found) (gethash id (a2a-agent-tasks agent))
+        (setf present found
+              kept (if (and found (terminal-state-p (a2a-task-state live)))
+                       live
+                       result))
+        (when found
+          (setf (gethash id (a2a-agent-tasks agent)) kept))))
+    (if present kept (%store-task agent result))))
+
 (defun %run-handler-into-task (agent message task)
   "Background half of a non-blocking send: TASK goes working, then to the
    handler's result. Nobody waits for this call, so any error ends here: it
    is reported with WARN and TASK goes failed, its status message the
-   condition's text. A task canceled before the run starts is left alone."
-  (unless (terminal-state-p (a2a-task-state task))
+   condition's text. A task canceled before or during the run stays canceled."
+  (when (%transition-task agent task :working)
     (handler-case
-        (progn
-          (%set-task-state task :working)
-          (let ((result (%run-handler agent message task)))
-            (cond
-              ((typep result 'a2a-task) (%store-task agent result))
-              ((typep result 'a2a-message)
-               (%set-task-state task :completed :message result))
-              (t (%set-task-state task :failed)))))
+        (let ((result (%run-handler agent message task)))
+          (typecase result
+            (a2a-task (%commit-task agent result))
+            (a2a-message (%transition-task agent task :completed :message result))
+            (t (%transition-task agent task :failed))))
       (error (condition)
-        (%fail-task task condition)
+        (%fail-task agent task condition)
         (warn "A2A task ~a failed in the background: ~a"
               (a2a-task-id task) condition)))))
 
@@ -337,10 +359,11 @@
                  :parts (list (make-text-part text)))))
     task))
 
-(defun %fail-task (task condition)
-  "TASK goes failed; its status message (role agent) is CONDITION's text."
-  (%set-task-state
-   task :failed
+(defun %fail-task (agent task condition)
+  "TASK goes failed unless it is terminal; its status message (role agent) is
+   CONDITION's text."
+  (%transition-task
+   agent task :failed
    :message (make-a2a-message :role :agent
                               :task-id (a2a-task-id task)
                               :context-id (a2a-task-context-id task)
@@ -359,14 +382,14 @@
              (handler-bind ((error (lambda (condition)
                                      (unless (typep condition 'a2a-error)
                                        (setf failure condition)))))
-               (restart-case (funcall fn agent message task)
+               (restart-case (funcall fn agent message (%copy-task task))
                  (use-value (value)
                    :report "Use a value as the handler's result"
                    :interactive %read-replacement
                    value)))
            (setf returned t))
       (when (and failure (not returned))
-        (%fail-task task failure)))))
+        (%fail-task agent task failure)))))
 
 (defun %history-length (params)
   (let ((cfg (param params "configuration")))
@@ -402,9 +425,10 @@
                     :context-id (or (a2a-message-context-id message)
                                     (make-id "ctx"))
                     :state :submitted))))
-    (setf (a2a-message-task-id message) (a2a-task-id task)
-          (a2a-message-context-id message) (a2a-task-context-id task)
-          (a2a-task-history task) (append (a2a-task-history task) (list message)))
+    (%with-store (agent)
+      (setf (a2a-message-task-id message) (a2a-task-id task)
+            (a2a-message-context-id message) (a2a-task-context-id task)
+            (a2a-task-history task) (append (a2a-task-history task) (list message))))
     (%store-task agent task)))
 
 (defun %apply-history-length (task history-length)
@@ -429,19 +453,19 @@
     (if (not blocking)
         (progn
           ;; The handler runs in the background; the caller polls GetTask.
-          (%set-task-state task :submitted)
+          (%transition-task agent task :submitted)
           (let ((snapshot (%copy-task task)))
             (handler-case (%run-detached agent message task)
               (a2a-error (c)
-                (%set-task-state task :rejected)
+                (%transition-task agent task :rejected)
                 (error c)))
             snapshot))
         (let ((result (%run-handler agent message task)))
           (cond
             ((typep result 'a2a-task)
-             (%store-task agent result))
+             (%commit-task agent result))
             ((typep result 'a2a-message)
-             (%set-task-state task :completed :message result)
+             (%transition-task agent task :completed :message result)
              result)
             (t
              (signal-a2a-error
@@ -456,29 +480,28 @@
 (defmethod stream-message ((agent a2a-agent) message &key on-event)
   (%require-streaming agent)
   (let* ((task (%prepare-task agent message)))
-    (setf (a2a-task-state task) :working)
-    (%store-task agent task)
+    (%transition-task agent task :working)
     (let ((events (list (encode-stream-event :task task)))
           (result (%run-handler agent message task)))
       (cond
         ((typep result 'a2a-message)
-         (%set-task-state task :completed :message result)
+         (%transition-task agent task :completed :message result)
          (let ((ev (encode-stream-event :message result)))
            (when on-event (funcall on-event ev))
            (make-a2a-stream-result (list ev))))
         ((typep result 'a2a-task)
-         (%store-task agent result)
-         (when (a2a-task-artifacts result)
-           (push (encode-stream-event :artifact-update result :last-chunk t) events))
-         (push (encode-stream-event :status-update result) events)
+         (let ((stored (%commit-task agent result)))
+           (when (a2a-task-artifacts stored)
+             (push (encode-stream-event :artifact-update stored :last-chunk t) events))
+           (push (encode-stream-event :status-update stored) events))
          (let ((ordered (nreverse events)))
            (when on-event
              (mapc on-event ordered))
            (make-a2a-stream-result ordered)))
         (t
          (signal-a2a-error
-                :message "handler must return a task or message"
-                :code +a2a-error-invalid-agent-response+))))))
+          :message "handler must return a task or message"
+          :code +a2a-error-invalid-agent-response+))))))
 
 (defmethod get-task ((agent a2a-agent) task-id &key history-length)
   (check-type history-length (or null (integer 0)))
@@ -522,12 +545,11 @@
 
 (defmethod cancel-task ((agent a2a-agent) task-id &key)
   (let ((task (%find-task agent task-id)))
-    (when (terminal-state-p (a2a-task-state task))
+    (unless (%transition-task agent task :canceled)
       (signal-a2a-error
-             :message "task is not cancelable"
-             :code +a2a-error-task-not-cancelable+))
-    (setf (a2a-task-state task) :canceled)
-    (%store-task agent task)))
+       :message "task is not cancelable"
+       :code +a2a-error-task-not-cancelable+))
+    task))
 
 (defmethod resubscribe-task ((agent a2a-agent) task-id &key on-event)
   (%require-streaming agent)

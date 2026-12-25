@@ -758,3 +758,37 @@
                 (a2a-protocol:a2a-error (c) (a2a-protocol:a2a-error-code c))
                 (error (c) (type-of c)))))
     (ok (eql rpc-protocol:+invalid-params+ code) (format nil "~a: ~s" method code))))
+
+;;; #29: a cancel during a running handler is final.
+(defun %gated-agent (finish)
+  "An agent whose handler waits until the returned gate opens, then calls FINISH
+   with the task."
+  (let* ((open nil)
+         (agent (a2a-protocol:make-a2a-agent
+                 :handler (lambda (agent message task &key)
+                            (declare (ignore agent message))
+                            (loop repeat 200 until open do (sleep 0.01))
+                            (funcall finish task)))))
+    (values agent (lambda () (setf open t)))))
+
+(defun %await-state (agent id state)
+  (loop repeat 200
+        for now = (a2a-protocol:a2a-task-state (a2a-protocol:get-task agent id))
+        until (eq now state)
+        do (sleep 0.01)
+        finally (return now)))
+
+(deftest-parametrize cancel-survives-the-running-handler
+    ((finish)
+     ((lambda (task) (setf (a2a-protocol:a2a-task-state task) :completed) task))
+     ((lambda (task) (declare (ignore task))
+        (a2a-protocol:make-a2a-message :role :agent :text "done")))
+     ((lambda (task) (declare (ignore task)) (error "late failure"))))
+  (multiple-value-bind (agent open-gate) (%gated-agent finish)
+    (let ((id (a2a-protocol:a2a-task-id
+               (a2a-protocol:send-message
+                agent (a2a-protocol:make-a2a-message :text "x") :blocking nil))))
+      (%await-state agent id :working)
+      (ok (eq :canceled (a2a-protocol:a2a-task-state (a2a-protocol:cancel-task agent id))))
+      (progn (funcall open-gate) (sleep 0.3))
+      (ok (eq :canceled (a2a-protocol:a2a-task-state (a2a-protocol:get-task agent id)))))))
