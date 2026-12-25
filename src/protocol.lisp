@@ -436,10 +436,13 @@
               :message "handler must return a task or message"
               :code +a2a-error-invalid-agent-response+)))))))
 
-(defmethod stream-message ((agent a2a-agent) message &key on-event)
+(defun %require-streaming (agent)
   (unless (a2a-agent-streaming-p agent)
     (signal-a2a-error :message "streaming is not supported"
-                      :code +a2a-error-unsupported-operation+))
+                      :code +a2a-error-unsupported-operation+)))
+
+(defmethod stream-message ((agent a2a-agent) message &key on-event)
+  (%require-streaming agent)
   (let* ((task (%prepare-task agent message)))
     (setf (a2a-task-state task) :working)
     (%store-task agent task)
@@ -512,9 +515,7 @@
     (%store-task agent task)))
 
 (defmethod resubscribe-task ((agent a2a-agent) task-id &key on-event)
-  (unless (a2a-agent-streaming-p agent)
-    (signal-a2a-error :message "streaming is not supported"
-                      :code +a2a-error-unsupported-operation+))
+  (%require-streaming agent)
   (let ((task (%find-task agent task-id)))
     (when (terminal-state-p (a2a-task-state task))
       (signal-a2a-error
@@ -551,6 +552,13 @@
    "pageSize" (getf plist :page-size)
    "totalSize" (getf plist :total-size)))
 
+(defun %message-param (params)
+  "The decoded \"message\" of PARAMS, or invalid-params."
+  (decode-message
+   (or (param params "message")
+       (signal-a2a-error :message "missing message"
+                         :code rpc-protocol:+invalid-params+))))
+
 (defun dispatch-a2a-method (agent method params &key protocol-version (principal *a2a-principal*))
   "HANDLER for rpc-serve. METHOD is a string. Returns a JSON-able result
    or an a2a-stream-result for streaming methods. PRINCIPAL is the caller as
@@ -566,39 +574,31 @@
               :message (format nil "unknown A2A method ~s" method)))
      (ecase op
        (:send-message
-        (let* ((raw (or (param params "message")
-                        (signal-a2a-error :message "missing message"
-                                          :code rpc-protocol:+invalid-params+)))
-               (message (decode-message raw))
+        (let* ((message (%message-param params))
                (blocking (not (%return-immediately params :default)))
                (result (send-message agent message :blocking blocking)))
           (encode-send-result result)))
        (:stream-message
-        (unless (a2a-agent-streaming-p agent)
-          (signal-a2a-error :message "streaming is not supported"
-                            :code +a2a-error-unsupported-operation+))
-        (let* ((raw (or (param params "message")
-                        (signal-a2a-error :message "missing message"
-                                          :code rpc-protocol:+invalid-params+)))
-               (message (decode-message raw)))
-          (stream-message agent message)))
+        (stream-message agent (%message-param params)))
        (:get-task
-        (encode-task (%find-task agent (%require-task-id params))
-                     :history-length (%history-length params)))
+        (encode-task (get-task agent (%require-task-id params)
+                               :history-length (%history-length params))))
        (:list-tasks
         (let ((status (let ((s (param params "status")))
-                        (when s (task-state-from-wire s)))))
+                        (when s (task-state-from-wire s))))
+              (history-length (%history-length params))
+              (include-artifacts (and (param params "includeArtifacts") t)))
           (%encode-list-result
            (list-tasks agent
                        :context-id (param params "contextId")
                        :status status
                        :page-size (param params "pageSize")
                        :page-token (param params "pageToken")
-                       :history-length (%history-length params)
-                       :include-artifacts (param params "includeArtifacts")
+                       :history-length history-length
+                       :include-artifacts include-artifacts
                        :status-timestamp-after (param params "statusTimestampAfter"))
-           (and (param params "includeArtifacts") t)
-           (%history-length params))))
+           include-artifacts
+           history-length)))
        (:cancel-task
         (encode-task (cancel-task agent (%require-task-id params))))
        (:subscribe

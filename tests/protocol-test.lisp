@@ -722,3 +722,18 @@
       (ok (equal "hi" (a2a-protocol:message-text
                        (a2a-protocol:task-status-message
                         (a2a-protocol:a2a-task-status task))))))))
+
+;;; #31: GetTask over the wire goes through the GET-TASK generic function.
+(defclass get-task-agent (a2a-protocol:a2a-agent) ())
+
+(defmethod a2a-protocol:get-task ((agent get-task-agent) task-id &key history-length)
+  (declare (ignore history-length))
+  (a2a-protocol:make-a2a-task :id task-id :context-id "from-the-method"
+                              :state :working))
+
+(deftest dispatch-get-task-calls-the-generic-function
+  (let ((result (a2a-protocol:dispatch-a2a-method
+                 (make-instance 'get-task-agent) "GetTask"
+                 (a2a-protocol:json-object "id" "t-1"))))
+    (ok (equal "t-1" (gethash "id" result)))
+    (ok (equal "from-the-method" (gethash "contextId" result)))))
