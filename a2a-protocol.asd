@@ -5,7 +5,8 @@
   :license "MIT"
   :depends-on ((:version "rpc-protocol" "0.3.0") "json-protocol" "json-backend-jzon"
                "secrets-protocol" "crypto-backend-ironclad"
-               (:version "concurrency-protocol" "0.1.1"))
+               (:version "concurrency-protocol" "0.1.1")
+               (:version "datetime-protocol" "0.8.0"))
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"

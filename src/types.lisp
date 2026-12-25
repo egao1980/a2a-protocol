@@ -213,10 +213,8 @@ changed: when a terminal task became terminal, the start of its TASK-TTL (#18)."
     (setf (slot-value status 'changed-at) (get-internal-real-time))))
 
 (defun iso8601-now ()
-  (multiple-value-bind (sec min hour day month year)
-      (decode-universal-time (get-universal-time) 0)
-    (format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ"
-            year month day hour min sec)))
+  "Now as RFC 3339 in UTC, with the fraction of the second (#35)."
+  (datetime-protocol:print-rfc3339 (datetime-protocol:now)))
 
 (defun make-task-status (state &key message timestamp)
   (make-instance 'task-status

@@ -174,19 +174,17 @@
           (%drop-task agent id))))))
 
 (defun %evict-one-terminal (agent)
-  "Under the store lock: drop the terminal task with the oldest status
-   timestamp. T when one was dropped."
-  (let ((victim nil)
-        (stamp nil))
+  "Under the store lock: drop the terminal task whose status changed first.
+   T when one was dropped."
+  (let ((victim nil))
     (maphash (lambda (id task)
-               (when (terminal-state-p (a2a-task-state task))
-                 (let ((ts (or (task-status-timestamp (a2a-task-status task)) "")))
-                   (when (or (null victim) (string< ts stamp))
-                     (setf victim id
-                           stamp ts)))))
+               (declare (ignore id))
+               (when (and (terminal-state-p (a2a-task-state task))
+                          (or (null victim) (%newer-task-p victim task)))
+                 (setf victim task)))
              (a2a-agent-tasks agent))
     (when victim
-      (%drop-task agent victim)
+      (%drop-task agent (a2a-task-id victim))
       t)))
 
 (defun %store-task (agent task)
@@ -508,8 +506,20 @@
   ;; Copy history slice without mutating stored task.
   (%apply-history-length (%copy-task (%find-task agent task-id)) history-length))
 
-(defun %task-timestamp (task)
-  (or (task-status-timestamp (a2a-task-status task)) ""))
+(defun %newer-task-p (a b)
+  "True when A's status changed after B's; the task id breaks a tie (#35)."
+  (let ((ta (%task-status-changed-at (a2a-task-status a)))
+        (tb (%task-status-changed-at (a2a-task-status b))))
+    (or (> ta tb)
+        (and (= ta tb) (string> (a2a-task-id a) (a2a-task-id b))))))
+
+(defun %status-after-p (task instant)
+  "True when TASK's status timestamp is an instant after INSTANT; a missing or
+   unreadable timestamp is not."
+  (let ((stamp (task-status-timestamp (a2a-task-status task))))
+    (and (stringp stamp)
+         (handler-case (datetime-protocol:< instant (datetime-protocol:parse-rfc3339 stamp))
+           (datetime-protocol:datetime-parse-error () nil)))))
 
 (defmethod list-tasks ((agent a2a-agent) &key context-id status page-size page-token
                                            history-length include-artifacts
@@ -517,15 +527,22 @@
   (declare (ignore include-artifacts))
   (check-type page-size (or null integer))
   (check-type history-length (or null (integer 0)))
-  (let* ((all (loop for task in (%owned-tasks agent)
+  (let* ((after (when status-timestamp-after
+                  (handler-case (datetime-protocol:parse-rfc3339 status-timestamp-after)
+                    (datetime-protocol:datetime-parse-error ()
+                      (signal-a2a-error
+                       :message (format nil "statusTimestampAfter ~s is not RFC 3339"
+                                        status-timestamp-after)
+                       :code rpc-protocol:+invalid-params+)))))
+         (all (loop for task in (%owned-tasks agent)
                     when (and (or (null context-id)
                                   (equal context-id (a2a-task-context-id task)))
                               (or (null status)
                                   (eq status (a2a-task-state task)))
-                              (or (null status-timestamp-after)
-                                  (string> (%task-timestamp task) status-timestamp-after)))
+                              (or (null after)
+                                  (%status-after-p task after)))
                       collect task))
-         (all (sort all #'string> :key #'%task-timestamp))
+         (all (sort all #'%newer-task-p))
          (size (or page-size 50))
          (size (min 100 (max 1 size)))
          (start (if (and page-token (stringp page-token) (plusp (length page-token)))
@@ -533,8 +550,8 @@
                     0))
          (start (min (max 0 start) (length all)))
          (rest (nthcdr start all))
-         (page (subseq rest 0 (min size (length rest))))
-         (next (when (> (length rest) size)
+         (page (loop repeat size for task in rest collect task))
+         (next (when (nthcdr size rest)
                  (princ-to-string (+ start size)))))
     (list :tasks (mapcar (lambda (task)
                            (%apply-history-length (%copy-task task) history-length))

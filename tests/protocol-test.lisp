@@ -743,6 +743,7 @@
     ((method params)
      ("ListTasks" (a2a-protocol:json-object "pageSize" "ten"))
      ("ListTasks" (a2a-protocol:json-object "statusTimestampAfter" 5))
+     ("ListTasks" (a2a-protocol:json-object "statusTimestampAfter" "yesterday"))
      ("ListTasks" (a2a-protocol:json-object "historyLength" "x"))
      ("ListTasks" (a2a-protocol:json-object "historyLength" -1))
      ("ListTasks" (a2a-protocol:json-object "pageToken" "abc"))
@@ -792,3 +793,40 @@
       (ok (eq :canceled (a2a-protocol:a2a-task-state (a2a-protocol:cancel-task agent id))))
       (progn (funcall open-gate) (sleep 0.3))
       (ok (eq :canceled (a2a-protocol:a2a-task-state (a2a-protocol:get-task agent id)))))))
+
+;;; #35: order by when the status changed, not by whole-second strings.
+(deftest list-tasks-pages-tasks-of-one-second
+  (let* ((agent (a2a-protocol:make-a2a-agent))
+         (created (loop repeat 120
+                        collect (a2a-protocol:a2a-task-id
+                                 (a2a-protocol:send-message
+                                  agent (a2a-protocol:make-a2a-message :text "x"))))))
+    (let ((seen '())
+          (token ""))
+      (loop for page = (a2a-protocol:list-tasks agent :page-size 50 :page-token token)
+            do (dolist (task (getf page :tasks))
+                 (push (a2a-protocol:a2a-task-id task) seen))
+               (setf token (getf page :next-page-token))
+            until (equal token ""))
+      (ok (equal created seen)
+          "newest first, every task once, oldest last"))))
+
+(defun %rfc3339-in-plus-one (unix-seconds)
+  "UNIX-SECONDS as local time at +01:00, whole seconds."
+  (multiple-value-bind (sec min hour day month year)
+      (decode-universal-time (+ unix-seconds 2208988800 3600) 0)
+    (format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0d+01:00"
+            year month day hour min sec)))
+
+(deftest status-timestamp-after-compares-instants
+  (let* ((agent (a2a-protocol:make-a2a-agent))
+         (now (datetime-protocol:instant-seconds (datetime-protocol:now))))
+    (a2a-protocol:send-message agent (a2a-protocol:make-a2a-message :text "x"))
+    (flet ((after (unix)
+             (gethash "totalSize"
+                      (a2a-protocol:dispatch-a2a-method
+                       agent "ListTasks"
+                       (a2a-protocol:json-object
+                        "statusTimestampAfter" (%rfc3339-in-plus-one unix))))))
+      (ok (eql 1 (after (- now 60))) "a minute before, at +01:00: listed")
+      (ok (eql 0 (after (+ now 60))) "a minute after, at +01:00: not listed"))))
