@@ -67,6 +67,9 @@ CI: canned [`cl-repository`](https://github.com/egao1980/cl-repository) (`test-s
 
 ## Changes
 
+- 0.8.1:
+  - README and `a2a-part` docstring: own part classes are `defschema` subclasses (#41)
+  - tests use exports only (#38)
 - 0.8.0 (#24):
   - wire types are `stack-schema:defschema` classes; `encode-*` / `decode-*` are `dump` / `parse` over them; the wire is unchanged
   - parts are three classes: `a2a-text-part`, `a2a-file-part`, `a2a-data-part` (all `a2a-part`); `encode-part` is a generic function, `decode-part` is exported
