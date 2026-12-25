@@ -239,6 +239,9 @@
  (:system "salza2" :version "2.1" :index-digest
   "sha256:fd2ad51e3ead3b3e0e886a288659776eca7e8281bd66f36d6aff753df44827c9"
   :registry "https://ghcr.io")
+ (:system "schema-protocol" :version "0.3.6" :index-digest
+  "sha256:350b9438d261440f1893fcd1078d0f01ce1d77cca806f9ea038fa1f8bbd8789c"
+  :registry "https://ghcr.io")
  (:system "secrets-protocol" :version "0.2.0" :index-digest
   "sha256:f4fa62eac8cc4a8c20d18a0b719ecc2cea3411ea6a7fa9cfcfbdcf1ec14078e7"
   :registry "https://ghcr.io")
@@ -296,4 +299,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("a2a-protocol.asd"
-   "sha256:3c169ec04fa5dc108829951db95ffcdcc0325d4f4596082eca5d404da01b6f86")))
+   "sha256:1d00a409e356a86ba15f931c749f7cc959e7053067208a112f278776c5102136")))

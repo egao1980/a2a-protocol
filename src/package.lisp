@@ -159,7 +159,12 @@
    #:make-a2a-retry-policy
    #:*a2a-retry-policy*
    #:call-with-auto-retry
-   #:a2a-backend-retryable-p)
+   #:a2a-backend-retryable-p
+   #:a2a-text-part
+   #:a2a-file-part
+   #:a2a-data-part
+   #:encode-part
+   #:decode-part)
   (:documentation
    "A2A 1.0 CLOS protocol. JSON-RPC methods are PascalCase (SendMessage, …);
     slash aliases (message/send, …) are accepted on dispatch."))
