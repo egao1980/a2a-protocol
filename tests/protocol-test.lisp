@@ -683,3 +683,23 @@
     (ng (nth-value 1 (gethash "securitySchemes"
                               (a2a-protocol:encode-agent-card
                                (a2a-protocol:make-agent-card :name "open")))))))
+
+;;; #27: a message result completes its task in every mode.
+(defun %message-agent ()
+  (a2a-protocol:make-a2a-agent
+   :handler (lambda (agent message task &key)
+              (declare (ignore agent message task))
+              (a2a-protocol:make-a2a-message :role :agent :text "hi"))))
+
+(deftest-parametrize message-result-completes-the-task
+    ((mode) (:blocking) (:streaming))
+  (let* ((agent (%message-agent))
+         (message (a2a-protocol:make-a2a-message :text "x")))
+    (ecase mode
+      (:blocking (a2a-protocol:send-message agent message))
+      (:streaming (a2a-protocol:stream-message agent message)))
+    (let ((task (a2a-protocol:get-task agent (a2a-protocol:a2a-message-task-id message))))
+      (ok (eq :completed (a2a-protocol:a2a-task-state task)))
+      (ok (equal "hi" (a2a-protocol:message-text
+                       (a2a-protocol:task-status-message
+                        (a2a-protocol:a2a-task-status task))))))))

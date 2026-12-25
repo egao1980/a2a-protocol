@@ -409,6 +409,7 @@
             ((typep result 'a2a-task)
              (%store-task agent result))
             ((typep result 'a2a-message)
+             (%set-task-state task :completed :message result)
              result)
             (t
              (signal-a2a-error
@@ -426,6 +427,7 @@
           (result (%run-handler agent message task)))
       (cond
         ((typep result 'a2a-message)
+         (%set-task-state task :completed :message result)
          (let ((ev (encode-stream-event :message result)))
            (when on-event (funcall on-event ev))
            (make-a2a-stream-result (list ev))))
