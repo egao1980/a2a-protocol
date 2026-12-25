@@ -29,12 +29,6 @@
     ((listp seq) seq)
     (t (list seq))))
 
-(defun %as-vector (seq)
-  (cond
-    ((null seq) :omit)
-    ((vectorp seq) seq)
-    (t (coerce seq 'vector))))
-
 ;;; --- enums ----------------------------------------------------------------
 
 (defparameter *task-states*
@@ -92,86 +86,75 @@
 
 ;;; --- parts / message / artifact / task ------------------------------------
 
-(defun encode-part (part)
-  (json-object
-   "text" (or (a2a-part-text part) :omit)
-   "raw" (or (a2a-part-raw part) :omit)
-   "url" (or (a2a-part-url part) :omit)
-   "data" (if (slot-boundp part 'data)
-              (or (a2a-part-data part) :omit)
-              :omit)
-   "filename" (or (a2a-part-filename part) :omit)
-   "mediaType" (or (a2a-part-media-type part) :omit)
-   "metadata" (or (a2a-part-metadata part) :omit)))
+(defun %wire (value)
+  "A DUMPed value as JSON data: lists become arrays (vectors). Copies."
+  (cond ((stringp value) value)
+        ((hash-table-p value)
+         (let ((h (make-hash-table :test 'equal)))
+           (maphash (lambda (k v) (setf (gethash k h) (%wire v))) value)
+           h))
+        ((or (consp value) (vectorp value)) (map 'vector #'%wire value))
+        (t value)))
+
+(defun %encode (object)
+  (%wire (stack-schema:dump object)))
+
+(defun %parse (class obj)
+  "OBJ (decoded JSON) as an instance of the wire schema CLASS. A field that
+   does not fit is an A2A invalid-params error with the schema error as cause."
+  (handler-bind ((stack-schema:schema-validation-error
+                   (lambda (c)
+                     (signal-a2a-error :message (princ-to-string c)
+                                       :code rpc-protocol:+invalid-params+
+                                       :cause c))))
+    (stack-schema:parse class obj :coerce t)))
+
+(defgeneric encode-part (part)
+  (:documentation "PART as its A2A 1.0 JSON object.")
+  (:method ((part a2a-text-part)) (%encode part))
+  (:method ((part a2a-file-part)) (%encode part))
+  (:method ((part a2a-data-part)) (%encode part)))
+
+(defun %has-key (obj key)
+  "KEY is present in OBJ (hash table or alist), whatever its value."
+  (cond ((hash-table-p obj) (nth-value 1 (gethash key obj)))
+        ((listp obj) (and (find key obj :key (lambda (e) (and (consp e) (car e)))
+                                        :test #'equal)
+                          t))))
 
 (defun decode-part (obj)
-  (make-instance 'a2a-part
-                 :text (or (param obj "text")
-                           (when (member (or (param obj "kind") (param obj "type"))
-                                         '("text") :test #'equal)
-                             (param obj "text")))
-                 :raw (param obj "raw")
-                 :url (param obj "url")
-                 :data (param obj "data")
-                 :filename (param obj "filename")
-                 :media-type (or (param obj "mediaType") (param obj "mimeType"))
-                 :metadata (param obj "metadata")))
+  "OBJ as a text, file or data part, by which of text / raw, url / data it
+   has. Exactly one of the four (A2A 1.0 oneof), else invalid-params."
+  (let ((kinds (loop for (key . class) in '(("text" . a2a-text-part)
+                                            ("raw" . a2a-file-part)
+                                            ("url" . a2a-file-part)
+                                            ("data" . a2a-data-part))
+                     when (%has-key obj key) collect class)))
+    (unless (= 1 (length kinds))
+      (signal-a2a-error
+       :message (format nil "a part has exactly one of text, raw, url, data (~d given)"
+                        (length kinds))
+       :code rpc-protocol:+invalid-params+
+       :data obj))
+    (%parse (first kinds) obj)))
 
 (defun encode-message (message)
-  (json-object
-   "messageId" (a2a-message-id message)
-   "contextId" (or (a2a-message-context-id message) :omit)
-   "taskId" (or (a2a-message-task-id message) :omit)
-   "role" (role-to-wire (a2a-message-role message))
-   "parts" (map 'vector #'encode-part (or (a2a-message-parts message) #()))
-   "metadata" (or (a2a-message-metadata message) :omit)
-   "extensions" (%as-vector (a2a-message-extensions message))
-   "referenceTaskIds" (%as-vector (a2a-message-reference-task-ids message))))
+  (%encode message))
 
 (defun decode-message (obj)
-  (make-a2a-message
-   :message-id (or (param obj "messageId") (param obj "message_id") (make-id "msg"))
-   :context-id (or (param obj "contextId") (param obj "context_id"))
-   :task-id (or (param obj "taskId") (param obj "task_id"))
-   :role (role-from-wire (or (param obj "role") "ROLE_USER"))
-   :parts (mapcar #'decode-part (%as-list (param obj "parts")))
-   :metadata (param obj "metadata")
-   :extensions (%as-list (param obj "extensions"))
-   :reference-task-ids (%as-list (or (param obj "referenceTaskIds")
-                                     (param obj "reference_task_ids")))))
+  (%parse 'a2a-message obj))
 
 (defun encode-artifact (artifact)
-  (json-object
-   "artifactId" (a2a-artifact-id artifact)
-   "name" (or (a2a-artifact-name artifact) :omit)
-   "description" (or (a2a-artifact-description artifact) :omit)
-   "parts" (map 'vector #'encode-part (or (a2a-artifact-parts artifact) #()))
-   "metadata" (or (a2a-artifact-metadata artifact) :omit)
-   "extensions" (%as-vector (a2a-artifact-extensions artifact))))
+  (%encode artifact))
 
 (defun decode-artifact (obj)
-  (make-a2a-artifact
-   :artifact-id (or (param obj "artifactId") (param obj "artifact_id") (make-id "art"))
-   :name (param obj "name")
-   :description (param obj "description")
-   :parts (mapcar #'decode-part (%as-list (param obj "parts")))
-   :metadata (param obj "metadata")
-   :extensions (%as-list (param obj "extensions"))))
+  (%parse 'a2a-artifact obj))
 
 (defun encode-task-status (status)
-  (json-object
-   "state" (task-state-to-wire (task-status-state status))
-   "message" (if (task-status-message status)
-                 (encode-message (task-status-message status))
-                 :omit)
-   "timestamp" (or (task-status-timestamp status) :omit)))
+  (%encode status))
 
 (defun decode-task-status (obj)
-  (make-task-status
-   (task-state-from-wire (or (param obj "state") "TASK_STATE_SUBMITTED"))
-   :message (let ((m (param obj "message")))
-              (when m (decode-message m)))
-   :timestamp (param obj "timestamp")))
+  (%parse 'task-status obj))
 
 (defun %slice-history (history history-length)
   (cond
@@ -181,28 +164,17 @@
     (t (subseq history (- (length history) history-length)))))
 
 (defun encode-task (task &key history-length (include-artifacts t))
-  (json-object
-   "id" (a2a-task-id task)
-   "contextId" (or (a2a-task-context-id task) :omit)
-   "status" (encode-task-status (a2a-task-status task))
-   "artifacts" (if include-artifacts
-                   (map 'vector #'encode-artifact (or (a2a-task-artifacts task) #()))
-                   :omit)
-   "history" (let ((hist (%slice-history (a2a-task-history task) history-length)))
-               (if hist (map 'vector #'encode-message hist) :omit))
-   "metadata" (or (a2a-task-metadata task) :omit)))
+  (let ((wire (%encode task))
+        (history (%slice-history (a2a-task-history task) history-length)))
+    (when include-artifacts
+      (setf (gethash "artifacts" wire)
+            (map 'vector #'encode-artifact (a2a-task-artifacts task))))
+    (when history
+      (setf (gethash "history" wire) (map 'vector #'encode-message history)))
+    wire))
 
 (defun decode-task (obj)
-  (make-a2a-task
-   :id (or (param obj "id") (make-id "task"))
-   :context-id (or (param obj "contextId") (param obj "context_id"))
-   :status (let ((st (param obj "status")))
-             (if st
-                 (decode-task-status st)
-                 (make-task-status :submitted)))
-   :artifacts (mapcar #'decode-artifact (%as-list (param obj "artifacts")))
-   :history (mapcar #'decode-message (%as-list (param obj "history")))
-   :metadata (param obj "metadata")))
+  (%parse 'a2a-task obj))
 
 (defun encode-send-result (value)
   (cond
@@ -266,38 +238,16 @@
       '(:streaming t :push-notifications nil)))
 
 (defun encode-agent-interface (iface)
-  (json-object
-   "url" (agent-interface-url iface)
-   "protocolBinding" (agent-interface-protocol-binding iface)
-   "protocolVersion" (agent-interface-protocol-version iface)
-   "tenant" (or (agent-interface-tenant iface) :omit)))
+  (%encode iface))
 
 (defun decode-agent-interface (obj)
-  (make-agent-interface
-   (param obj "url")
-   :protocol-binding (or (param obj "protocolBinding") "JSONRPC")
-   :protocol-version (or (param obj "protocolVersion") +a2a-protocol-version+)
-   :tenant (param obj "tenant")))
+  (%parse 'agent-interface obj))
 
 (defun encode-agent-skill (skill)
-  (json-object
-   "id" (agent-skill-id skill)
-   "name" (agent-skill-name skill)
-   "description" (agent-skill-description skill)
-   "tags" (map 'vector #'identity (or (agent-skill-tags skill) #()))
-   "examples" (%as-vector (agent-skill-examples skill))
-   "inputModes" (%as-vector (agent-skill-input-modes skill))
-   "outputModes" (%as-vector (agent-skill-output-modes skill))))
+  (%encode skill))
 
 (defun decode-agent-skill (obj)
-  (make-agent-skill
-   (or (param obj "id") "skill")
-   :name (param obj "name")
-   :description (param obj "description")
-   :tags (%as-list (param obj "tags"))
-   :examples (%as-list (param obj "examples"))
-   :input-modes (%as-list (param obj "inputModes"))
-   :output-modes (%as-list (param obj "outputModes"))))
+  (%parse 'agent-skill obj))
 
 (defun %card-interfaces (card)
   (or (agent-card-supported-interfaces card)
@@ -307,42 +257,35 @@
 
 (defun encode-agent-card (card)
   "A2A 1.0: protocolVersion and url live on supportedInterfaces[], not the card root."
-  (json-object
-   "name" (agent-card-name card)
-   "description" (agent-card-description card)
-   "version" (agent-card-version card)
-   "supportedInterfaces"
-   (map 'vector #'encode-agent-interface (%card-interfaces card))
-   "capabilities" (%encode-capabilities (agent-card-capabilities card))
-   "defaultInputModes" (map 'vector #'identity
-                            (or (agent-card-default-input-modes card) '("text/plain")))
-   "defaultOutputModes" (map 'vector #'identity
-                             (or (agent-card-default-output-modes card) '("text/plain")))
-   "skills" (map 'vector #'encode-agent-skill (or (agent-card-skills card) #()))
-   "documentationUrl" (or (agent-card-documentation-url card) :omit)
-   "iconUrl" (or (agent-card-icon-url card) :omit)
-   "securitySchemes" (or (agent-card-security-schemes card) :omit)
-   "security" (if (agent-card-security card)
-                  (%as-vector (agent-card-security card))
-                  :omit)))
+  (%encode card))
 
 (defun decode-agent-card (obj)
-  (let ((ifaces (mapcar #'decode-agent-interface
-                        (%as-list (param obj "supportedInterfaces")))))
-    (make-agent-card
-     :name (param obj "name")
-     :description (param obj "description")
-     :version (param obj "version")
-     :supported-interfaces (or ifaces
-                               (when (param obj "url")
-                                 (list (make-agent-interface (param obj "url")))))
-     :capabilities (%decode-capabilities (param obj "capabilities"))
-     :default-input-modes (%as-list (param obj "defaultInputModes"))
-     :default-output-modes (%as-list (param obj "defaultOutputModes"))
-     :skills (mapcar #'decode-agent-skill (%as-list (param obj "skills")))
-     :documentation-url (param obj "documentationUrl")
-     :icon-url (param obj "iconUrl")
-     :url (param obj "url")
-     :security-schemes (let ((s (param obj "securitySchemes")))
-                         (and (hash-table-p s) s))
-     :security (%as-list (param obj "security")))))
+  "A legacy root url, and no supportedInterfaces, makes one interface."
+  (let ((card (%parse 'agent-card obj)))
+    (unless (agent-card-supported-interfaces card)
+      (setf (agent-card-supported-interfaces card)
+            (%default-interfaces (agent-card-url card))))
+    card))
+
+;;; --- wire fields that need a mapping on PARSE ---------------------------
+
+(defmethod stack-schema:coerce-field ((schema (eql 'a2a-message)) (slot (eql 'role)) value)
+  (role-from-wire value))
+
+(defmethod stack-schema:coerce-field ((schema (eql 'a2a-message)) (slot (eql 'parts)) value)
+  (unless (eq value :null)
+    (mapcar #'decode-part (%as-list value))))
+
+(defmethod stack-schema:coerce-field ((schema (eql 'a2a-artifact)) (slot (eql 'parts)) value)
+  (unless (eq value :null)
+    (mapcar #'decode-part (%as-list value))))
+
+(defmethod stack-schema:coerce-field ((schema (eql 'task-status)) (slot (eql 'state)) value)
+  (task-state-from-wire value))
+
+(defmethod stack-schema:coerce-field ((schema (eql 'agent-card)) (slot (eql 'capabilities)) value)
+  (%decode-capabilities value))
+
+(defmethod stack-schema:coerce-field ((schema (eql 'agent-card)) (slot (eql 'security-schemes))
+                                      value)
+  (and (hash-table-p value) value))

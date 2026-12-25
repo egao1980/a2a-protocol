@@ -92,32 +92,6 @@
          :message (format nil "~a must be of type ~(~s~), got ~s" key type value)
          :code rpc-protocol:+invalid-params+))))
 
-(defun %canonical-method (method)
-  (cond
-    ((member method '("SendMessage" "message/send") :test #'string=) :send-message)
-    ((member method '("SendStreamingMessage" "message/stream") :test #'string=)
-     :stream-message)
-    ((member method '("GetTask" "tasks/get") :test #'string=) :get-task)
-    ((member method '("ListTasks" "tasks/list") :test #'string=) :list-tasks)
-    ((member method '("CancelTask" "tasks/cancel") :test #'string=) :cancel-task)
-    ((member method '("SubscribeToTask" "tasks/resubscribe" "tasks/subscribe")
-             :test #'string=)
-     :subscribe)
-    ((member method '("GetExtendedAgentCard" "agent/getAuthenticatedExtendedCard")
-             :test #'string=)
-     :extended-card)
-    ((member method '("CreateTaskPushNotificationConfig"
-                      "GetTaskPushNotificationConfig"
-                      "ListTaskPushNotificationConfig"
-                      "DeleteTaskPushNotificationConfig"
-                      "tasks/pushNotificationConfig/set"
-                      "tasks/pushNotificationConfig/get"
-                      "tasks/pushNotificationConfig/list"
-                      "tasks/pushNotificationConfig/delete")
-             :test #'string=)
-     :push)
-    (t nil)))
-
 (defun %normalize-a2a-version (ver)
   "Empty / absent A2A-Version MUST be treated as 0.3."
   (if (or (null ver) (and (stringp ver) (zerop (length (string-trim '(#\Space) ver)))))
@@ -613,74 +587,101 @@
        (signal-a2a-error :message "missing message"
                          :code rpc-protocol:+invalid-params+))))
 
+(defvar *a2a-methods* (make-hash-table :test 'equal)
+  "The method table: every accepted method spelling → handler (AGENT PARAMS).")
+
+(defmacro define-a2a-method (spellings (agent params) &body body)
+  "Store one handler under each of SPELLINGS in *A2A-METHODS*."
+  `(let ((handler (lambda (,agent ,params)
+                    (declare (ignorable ,agent ,params))
+                    ,@body)))
+     (dolist (spelling ',spellings)
+       (setf (gethash spelling *a2a-methods*) handler))))
+
+(define-a2a-method ("SendMessage" "message/send") (agent params)
+  (let* ((message (%message-param params))
+         (blocking (not (%return-immediately params :default)))
+         (result (send-message agent message :blocking blocking)))
+    (encode-send-result result)))
+
+(define-a2a-method ("SendStreamingMessage" "message/stream") (agent params)
+  (stream-message agent (%message-param params)))
+
+(define-a2a-method ("GetTask" "tasks/get") (agent params)
+  (encode-task (get-task agent (%require-task-id params)
+                         :history-length (%history-length params))))
+
+(define-a2a-method ("ListTasks" "tasks/list") (agent params)
+  (let ((status (let ((s (%param params "status" 'string)))
+                  (when s (task-state-from-wire s))))
+        (history-length (%history-length params))
+        (include-artifacts (and (param params "includeArtifacts") t))
+        (page-token (%param params "pageToken" 'string)))
+    (when (and page-token (plusp (length page-token))
+               (not (every #'digit-char-p page-token)))
+      (signal-a2a-error :message (format nil "pageToken ~s is not valid" page-token)
+                        :code rpc-protocol:+invalid-params+))
+    (%encode-list-result
+     (list-tasks agent
+                 :context-id (%param params "contextId" 'string)
+                 :status status
+                 :page-size (%param params "pageSize" 'integer)
+                 :page-token page-token
+                 :history-length history-length
+                 :include-artifacts include-artifacts
+                 :status-timestamp-after (%param params "statusTimestampAfter" 'string))
+     include-artifacts
+     history-length)))
+
+(define-a2a-method ("CancelTask" "tasks/cancel") (agent params)
+  (encode-task (cancel-task agent (%require-task-id params))))
+
+(define-a2a-method ("SubscribeToTask" "tasks/resubscribe" "tasks/subscribe") (agent params)
+  (resubscribe-task agent (%require-task-id params)))
+
+(define-a2a-method ("CreateTaskPushNotificationConfig"
+                    "GetTaskPushNotificationConfig"
+                    "ListTaskPushNotificationConfig"
+                    "DeleteTaskPushNotificationConfig"
+                    "tasks/pushNotificationConfig/set"
+                    "tasks/pushNotificationConfig/get"
+                    "tasks/pushNotificationConfig/list"
+                    "tasks/pushNotificationConfig/delete")
+    (agent params)
+  (signal-a2a-error
+   :message "push notifications are not supported"
+   :code +a2a-error-push-not-supported+))
+
+(define-a2a-method ("GetExtendedAgentCard" "agent/getAuthenticatedExtendedCard") (agent params)
+  (unless (%capability-p (a2a-agent-card agent) :extended-agent-card)
+    (signal-a2a-error
+     :message "extended agent card is not supported"
+     :code +a2a-error-unsupported-operation+))
+  (let ((card (a2a-agent-extended-card agent)))
+    (unless card
+      (signal-a2a-error
+       :message "extended agent card is not configured"
+       :code +a2a-error-extended-card-not-configured+))
+    (unless *a2a-principal*
+      (signal-a2a-error
+       :message "the extended agent card needs an authenticated caller"
+       :code +a2a-error-unsupported-operation+))
+    (encode-agent-card card)))
+
 (defun dispatch-a2a-method (agent method params &key protocol-version (principal *a2a-principal*))
   "HANDLER for rpc-serve. METHOD is a string. Returns a JSON-able result
    or an a2a-stream-result for streaming methods. PRINCIPAL is the caller as
    the binding authenticated it (default *A2A-PRINCIPAL*): tasks are visible
    only to the principal that created them, and GetExtendedAgentCard needs one."
   (let ((*a2a-principal* principal))
-   (let ((params (%ensure-params params))
-         (op (%canonical-method method)))
-     (%check-version params protocol-version)
-     (unless op
-       (error 'rpc-protocol:rpc-error
-              :code rpc-protocol:+method-not-found+
-              :message (format nil "unknown A2A method ~s" method)))
-     (ecase op
-       (:send-message
-        (let* ((message (%message-param params))
-               (blocking (not (%return-immediately params :default)))
-               (result (send-message agent message :blocking blocking)))
-          (encode-send-result result)))
-       (:stream-message
-        (stream-message agent (%message-param params)))
-       (:get-task
-        (encode-task (get-task agent (%require-task-id params)
-                               :history-length (%history-length params))))
-       (:list-tasks
-        (let ((status (let ((s (%param params "status" 'string)))
-                        (when s (task-state-from-wire s))))
-              (history-length (%history-length params))
-              (include-artifacts (and (param params "includeArtifacts") t))
-              (page-token (%param params "pageToken" 'string)))
-          (when (and page-token (plusp (length page-token))
-                     (not (every #'digit-char-p page-token)))
-            (signal-a2a-error :message (format nil "pageToken ~s is not valid" page-token)
-                              :code rpc-protocol:+invalid-params+))
-          (%encode-list-result
-           (list-tasks agent
-                       :context-id (%param params "contextId" 'string)
-                       :status status
-                       :page-size (%param params "pageSize" 'integer)
-                       :page-token page-token
-                       :history-length history-length
-                       :include-artifacts include-artifacts
-                       :status-timestamp-after (%param params "statusTimestampAfter" 'string))
-           include-artifacts
-           history-length)))
-       (:cancel-task
-        (encode-task (cancel-task agent (%require-task-id params))))
-       (:subscribe
-        (resubscribe-task agent (%require-task-id params)))
-       (:push
-        (signal-a2a-error
-         :message "push notifications are not supported"
-         :code +a2a-error-push-not-supported+))
-       (:extended-card
-        (unless (%capability-p (a2a-agent-card agent) :extended-agent-card)
-          (signal-a2a-error
-           :message "extended agent card is not supported"
-           :code +a2a-error-unsupported-operation+))
-        (let ((card (a2a-agent-extended-card agent)))
-          (unless card
-            (signal-a2a-error
-             :message "extended agent card is not configured"
-             :code +a2a-error-extended-card-not-configured+))
-          (unless *a2a-principal*
-            (signal-a2a-error
-             :message "the extended agent card needs an authenticated caller"
-             :code +a2a-error-unsupported-operation+))
-          (encode-agent-card card)))))))
+    (let ((params (%ensure-params params))
+          (handler (and (stringp method) (gethash method *a2a-methods*))))
+      (%check-version params protocol-version)
+      (unless handler
+        (error 'rpc-protocol:rpc-error
+               :code rpc-protocol:+method-not-found+
+               :message (format nil "unknown A2A method ~s" method)))
+      (funcall handler agent params))))
 
 (defun serve-a2a (agent &rest options &key (transport rpc-protocol:*rpc-transport*)
                   &allow-other-keys)

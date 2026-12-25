@@ -54,6 +54,13 @@ CI: canned [`cl-repository`](https://github.com/egao1980/cl-repository) (`test-s
 
 ## Changes
 
+- 0.8.0 (#24):
+  - wire types are `stack-schema:defschema` classes; `encode-*` / `decode-*` are `dump` / `parse` over them; the wire is unchanged
+  - parts are three classes: `a2a-text-part`, `a2a-file-part`, `a2a-data-part` (all `a2a-part`); `encode-part` is a generic function, `decode-part` is exported
+  - a part has exactly one of `text`, `raw`, `url`, `data`, else -32602; a data part's `false` / `null` round-trips
+  - a field of the wrong type in a decoded object answers -32602 (the schema error is the `:cause`)
+  - one table for A2A errors and one for method spellings
+  - depends on `schema-protocol` 0.3.6
 - 0.7.0:
   - a handler's message result completes its task in blocking and streaming sends too (#27)
   - a terminal state is final: a cancel during a running handler stays canceled; the handler works on a copy of the task (#29)

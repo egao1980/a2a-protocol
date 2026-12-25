@@ -10,16 +10,6 @@
   (list +a2a-protocol-version+ "0.3")
   "Newest-first versions this implementation speaks. Empty A2A-Version ⇒ 0.3 per spec.")
 
-(defconstant +a2a-error-task-not-found+ -32001)
-(defconstant +a2a-error-task-not-cancelable+ -32002)
-(defconstant +a2a-error-push-not-supported+ -32003)
-(defconstant +a2a-error-unsupported-operation+ -32004)
-(defconstant +a2a-error-content-type-not-supported+ -32005)
-(defconstant +a2a-error-invalid-agent-response+ -32006)
-(defconstant +a2a-error-extended-card-not-configured+ -32007)
-(defconstant +a2a-error-extension-support-required+ -32008)
-(defconstant +a2a-error-version-not-supported+ -32009)
-
 (defvar *a2a-backend* nil)
 
 (defvar *a2a-principal* nil
@@ -43,15 +33,30 @@
 
 ;;; --- card -----------------------------------------------------------------
 
-(defclass agent-interface ()
-  ((url :initarg :url :accessor agent-interface-url)
-   (protocol-binding :initarg :protocol-binding
-                     :accessor agent-interface-protocol-binding
-                     :initform "JSONRPC")
-   (protocol-version :initarg :protocol-version
-                     :accessor agent-interface-protocol-version
-                     :initform +a2a-protocol-version+)
-   (tenant :initarg :tenant :accessor agent-interface-tenant :initform nil)))
+(stack-schema:defschema wire-object ()
+  (:key-style :camel)
+  (:extra :ignore))
+
+;;; Wire base. Absent = unbound: DUMP omits it, a reader answers NIL.
+
+(defmethod slot-unbound (class (object wire-object) slot)
+  (declare (ignore class slot))
+  nil)
+
+(defmethod (setf c2mop:slot-value-using-class) :after
+  (value class (object wire-object) slot)
+  "NIL written to an :optional slot means absent: make it unbound."
+  (declare (ignore class))
+  (when (and (null value) (stack-schema:slot-optional-p slot))
+    (slot-makunbound object (c2mop:slot-definition-name slot))))
+
+(stack-schema:defschema agent-interface (wire-object)
+  (url string :initform nil :accessor agent-interface-url)
+  (protocol-binding string :initform "JSONRPC"
+                           :accessor agent-interface-protocol-binding)
+  (protocol-version string :initform +a2a-protocol-version+
+                           :accessor agent-interface-protocol-version)
+  (tenant string :optional t :accessor agent-interface-tenant))
 
 (defun make-agent-interface (url &key (protocol-binding "JSONRPC")
                                    (protocol-version +a2a-protocol-version+)
@@ -62,14 +67,20 @@
                  :protocol-version protocol-version
                  :tenant tenant))
 
-(defclass agent-skill ()
-  ((id :initarg :id :accessor agent-skill-id)
-   (name :initarg :name :accessor agent-skill-name)
-   (description :initarg :description :accessor agent-skill-description :initform "")
-   (tags :initarg :tags :accessor agent-skill-tags :initform '("echo"))
-   (examples :initarg :examples :accessor agent-skill-examples :initform nil)
-   (input-modes :initarg :input-modes :accessor agent-skill-input-modes :initform nil)
-   (output-modes :initarg :output-modes :accessor agent-skill-output-modes :initform nil)))
+(stack-schema:defschema agent-skill (wire-object)
+  (id string :initform "skill" :accessor agent-skill-id)
+  (name string :initform nil :accessor agent-skill-name)
+  (description string :initform "" :accessor agent-skill-description)
+  (tags (list string) :initform (list "echo") :dump nil :accessor agent-skill-tags)
+  (examples (list string) :optional t :accessor agent-skill-examples)
+  (input-modes (list string) :optional t :accessor agent-skill-input-modes)
+  (output-modes (list string) :optional t :accessor agent-skill-output-modes)
+  (:compute tags (self) (coerce (agent-skill-tags self) 'vector)))
+
+(defmethod shared-initialize :after ((skill agent-skill) slot-names &key)
+  (declare (ignore slot-names))
+  (unless (agent-skill-name skill)
+    (setf (slot-value skill 'name) (agent-skill-id skill))))
 
 (defun make-agent-skill (id &key name description tags examples input-modes output-modes)
   (make-instance 'agent-skill
@@ -81,33 +92,39 @@
                  :input-modes input-modes
                  :output-modes output-modes))
 
-(defclass agent-card ()
-  ((name :initarg :name :accessor agent-card-name :initform "cl-stack-a2a")
-   (description :initarg :description :accessor agent-card-description
-                :initform "A2A agent")
-   (version :initarg :version :accessor agent-card-version :initform "0.1.0")
-   (supported-interfaces :initarg :supported-interfaces
-                         :accessor agent-card-supported-interfaces
-                         :initform nil)
-   (capabilities :initarg :capabilities :accessor agent-card-capabilities
-                 :initform '(:streaming t :push-notifications nil))
-   (default-input-modes :initarg :default-input-modes
-                        :accessor agent-card-default-input-modes
-                        :initform '("text/plain"))
-   (default-output-modes :initarg :default-output-modes
-                         :accessor agent-card-default-output-modes
-                         :initform '("text/plain"))
-   (skills :initarg :skills :accessor agent-card-skills :initform nil)
-   (documentation-url :initarg :documentation-url
-                      :accessor agent-card-documentation-url :initform nil)
-   (icon-url :initarg :icon-url :accessor agent-card-icon-url :initform nil)
-   (provider :initarg :provider :accessor agent-card-provider :initform nil)
-   (url :initarg :url :accessor agent-card-url :initform nil)
-   (security-schemes :initarg :security-schemes
-                     :accessor agent-card-security-schemes :initform nil
-                     :documentation "securitySchemes: JSON object, name → scheme.")
-   (security :initarg :security :accessor agent-card-security :initform nil
-             :documentation "security: list of JSON objects, scheme name → scopes.")))
+(stack-schema:defschema agent-card (wire-object)
+  (name string :initform "cl-stack-a2a" :accessor agent-card-name)
+  (description string :initform "A2A agent" :accessor agent-card-description)
+  (version string :initform "0.1.0" :accessor agent-card-version)
+  ;; A2A 1.0: protocolVersion and url live on supportedInterfaces[], not the root.
+  (supported-interfaces (list agent-interface) :initform nil :dump nil
+                                               :accessor agent-card-supported-interfaces)
+  (capabilities t :initform (list :streaming t :push-notifications nil) :dump nil
+                  :accessor agent-card-capabilities)
+  (default-input-modes (list string) :initform (list "text/plain") :dump nil
+    :accessor agent-card-default-input-modes)
+  (default-output-modes (list string) :initform (list "text/plain") :dump nil
+    :accessor agent-card-default-output-modes)
+  (skills (list agent-skill) :initform nil :dump nil :accessor agent-card-skills)
+  (documentation-url string :optional t :accessor agent-card-documentation-url)
+  (icon-url string :optional t :accessor agent-card-icon-url)
+  ;; securitySchemes: JSON object, name → scheme.
+  (security-schemes t :optional t :accessor agent-card-security-schemes)
+  ;; security: list of JSON objects, scheme name → scopes.
+  (security (list t) :optional t :accessor agent-card-security)
+  ;; legacy root url: read, never written
+  (url string :optional t :dump nil :accessor agent-card-url)
+  (provider t :wire nil :initform nil :accessor agent-card-provider)
+  (:compute supported-interfaces (self)
+            (map 'vector #'encode-agent-interface (%card-interfaces self)))
+  (:compute capabilities (self)
+            (%encode-capabilities (agent-card-capabilities self)))
+  (:compute default-input-modes (self)
+            (coerce (or (agent-card-default-input-modes self) '("text/plain")) 'vector))
+  (:compute default-output-modes (self)
+            (coerce (or (agent-card-default-output-modes self) '("text/plain")) 'vector))
+  (:compute skills (self)
+            (map 'vector #'encode-agent-skill (agent-card-skills self))))
 
 (defun %default-interfaces (url)
   (list (make-agent-interface (or url "http://127.0.0.1/"))))
@@ -135,36 +152,58 @@
 
 ;;; --- message / part / artifact / task -------------------------------------
 
-(defclass a2a-part ()
-  ((text :initarg :text :accessor a2a-part-text :initform nil)
-   (raw :initarg :raw :accessor a2a-part-raw :initform nil)
-   (url :initarg :url :accessor a2a-part-url :initform nil)
-   (data :initarg :data :accessor a2a-part-data :initform nil)
-   (filename :initarg :filename :accessor a2a-part-filename :initform nil)
-   (media-type :initarg :media-type :accessor a2a-part-media-type :initform nil)
-   (metadata :initarg :metadata :accessor a2a-part-metadata :initform nil)))
+(stack-schema:defschema a2a-part (wire-object)
+  (media-type string :optional t :aliases ("mimeType") :accessor a2a-part-media-type)
+  (metadata t :optional t :accessor a2a-part-metadata))
+
+;;; A part is exactly one kind. Readers of the other kinds answer NIL.
+
+(defgeneric a2a-part-text (part) (:method ((part a2a-part)) nil))
+
+(defgeneric a2a-part-raw (part) (:method ((part a2a-part)) nil))
+
+(defgeneric a2a-part-url (part) (:method ((part a2a-part)) nil))
+
+(defgeneric a2a-part-filename (part) (:method ((part a2a-part)) nil))
+
+(defgeneric a2a-part-data (part) (:method ((part a2a-part)) nil))
+
+(stack-schema:defschema a2a-text-part (a2a-part)
+  (text string :accessor a2a-part-text))
+
+(stack-schema:defschema a2a-file-part (a2a-part)
+  (raw string :optional t :accessor a2a-part-raw)
+  (url string :optional t :accessor a2a-part-url)
+  (filename string :optional t :accessor a2a-part-filename))
+
+(stack-schema:defschema a2a-data-part (a2a-part)
+  ;; required: NIL stays bound and goes out as false
+  (data t :accessor a2a-part-data))
 
 (defun make-text-part (text &key media-type metadata)
-  (make-instance 'a2a-part :text (if (stringp text) text (princ-to-string text))
-                           :media-type media-type :metadata metadata))
+  (make-instance 'a2a-text-part :text (if (stringp text) text (princ-to-string text))
+                                :media-type media-type :metadata metadata))
 
 (defun make-data-part (data &key media-type metadata)
-  (make-instance 'a2a-part :data data :media-type media-type :metadata metadata))
+  (make-instance 'a2a-data-part :data data :media-type media-type :metadata metadata))
 
 (defun make-file-part (&key raw url filename media-type metadata)
-  (make-instance 'a2a-part :raw raw :url url :filename filename
-                           :media-type media-type :metadata metadata))
+  (make-instance 'a2a-file-part :raw raw :url url :filename filename
+                                :media-type media-type :metadata metadata))
 
-(defclass a2a-message ()
-  ((message-id :initarg :message-id :accessor a2a-message-id :initform nil)
-   (context-id :initarg :context-id :accessor a2a-message-context-id :initform nil)
-   (task-id :initarg :task-id :accessor a2a-message-task-id :initform nil)
-   (role :initarg :role :accessor a2a-message-role :initform :user)
-   (parts :initarg :parts :accessor a2a-message-parts :initform nil)
-   (metadata :initarg :metadata :accessor a2a-message-metadata :initform nil)
-   (extensions :initarg :extensions :accessor a2a-message-extensions :initform nil)
-   (reference-task-ids :initarg :reference-task-ids
-                       :accessor a2a-message-reference-task-ids :initform nil)))
+(stack-schema:defschema a2a-message (wire-object)
+  (message-id string :initform (make-id "msg") :aliases ("message_id")
+                     :accessor a2a-message-id)
+  (context-id string :optional t :aliases ("context_id") :accessor a2a-message-context-id)
+  (task-id string :optional t :aliases ("task_id") :accessor a2a-message-task-id)
+  (role keyword :initform :user :dump nil :accessor a2a-message-role)
+  (parts list :initform nil :dump nil :accessor a2a-message-parts)
+  (metadata t :optional t :accessor a2a-message-metadata)
+  (extensions (list string) :optional t :accessor a2a-message-extensions)
+  (reference-task-ids (list string) :optional t :aliases ("reference_task_ids")
+                                    :accessor a2a-message-reference-task-ids)
+  (:compute role (self) (role-to-wire (a2a-message-role self)))
+  (:compute parts (self) (map 'vector #'encode-part (a2a-message-parts self))))
 
 (defun make-a2a-message (&key message-id context-id task-id (role :user) parts
                            metadata extensions reference-task-ids text)
@@ -183,13 +222,15 @@
         for text = (a2a-part-text part)
         when text return text))
 
-(defclass a2a-artifact ()
-  ((artifact-id :initarg :artifact-id :accessor a2a-artifact-id :initform nil)
-   (name :initarg :name :accessor a2a-artifact-name :initform nil)
-   (description :initarg :description :accessor a2a-artifact-description :initform nil)
-   (parts :initarg :parts :accessor a2a-artifact-parts :initform nil)
-   (metadata :initarg :metadata :accessor a2a-artifact-metadata :initform nil)
-   (extensions :initarg :extensions :accessor a2a-artifact-extensions :initform nil)))
+(stack-schema:defschema a2a-artifact (wire-object)
+  (artifact-id string :initform (make-id "art") :aliases ("artifact_id")
+                      :accessor a2a-artifact-id)
+  (name string :optional t :accessor a2a-artifact-name)
+  (description string :optional t :accessor a2a-artifact-description)
+  (parts list :initform nil :dump nil :accessor a2a-artifact-parts)
+  (metadata t :optional t :accessor a2a-artifact-metadata)
+  (extensions (list string) :optional t :accessor a2a-artifact-extensions)
+  (:compute parts (self) (map 'vector #'encode-part (a2a-artifact-parts self))))
 
 (defun make-a2a-artifact (&key artifact-id name description parts metadata extensions)
   (make-instance 'a2a-artifact
@@ -200,13 +241,15 @@
                  :metadata metadata
                  :extensions extensions))
 
-(defclass task-status ()
-  ((state :initarg :state :accessor task-status-state :initform :submitted)
-   (message :initarg :message :accessor task-status-message :initform nil)
-   (timestamp :initarg :timestamp :accessor task-status-timestamp :initform nil)
-   (changed-at :initform (get-internal-real-time) :reader %task-status-changed-at
-               :documentation "Internal real time the status was made or its state last
-changed: when a terminal task became terminal, the start of its TASK-TTL (#18).")))
+(stack-schema:defschema task-status (wire-object)
+  (state keyword :initform :submitted :dump nil :accessor task-status-state)
+  (message a2a-message :optional t :accessor task-status-message)
+  (timestamp string :optional t :accessor task-status-timestamp)
+  ;; Internal real time the status was made or its state last changed: when a
+  ;; terminal task became terminal, the start of its TASK-TTL (#18).
+  (changed-at t :wire nil :initform (get-internal-real-time)
+                :accessor %task-status-changed-at)
+  (:compute state (self) (task-state-to-wire (task-status-state self))))
 
 (defmethod (setf task-status-state) :before (state (status task-status))
   (unless (eq state (task-status-state status))
@@ -221,14 +264,15 @@ changed: when a terminal task became terminal, the start of its TASK-TTL (#18)."
                  :state state :message message
                  :timestamp (or timestamp (iso8601-now))))
 
-(defclass a2a-task ()
-  ((id :initarg :id :accessor a2a-task-id)
-   (context-id :initarg :context-id :accessor a2a-task-context-id :initform nil)
-   (status :initarg :status :accessor a2a-task-status
-           :initform (make-task-status :submitted))
-   (artifacts :initarg :artifacts :accessor a2a-task-artifacts :initform nil)
-   (history :initarg :history :accessor a2a-task-history :initform nil)
-   (metadata :initarg :metadata :accessor a2a-task-metadata :initform nil)))
+(stack-schema:defschema a2a-task (wire-object)
+  (id string :initform (make-id "task") :accessor a2a-task-id)
+  (context-id string :optional t :initform (make-id "ctx") :aliases ("context_id")
+                     :accessor a2a-task-context-id)
+  (status task-status :initform (make-task-status :submitted) :accessor a2a-task-status)
+  ;; ENCODE-TASK writes these two: include-artifacts, history-length
+  (artifacts (list a2a-artifact) :initform nil :dump nil :accessor a2a-task-artifacts)
+  (history (list a2a-message) :initform nil :dump nil :accessor a2a-task-history)
+  (metadata t :optional t :accessor a2a-task-metadata))
 
 (defun make-a2a-task (&key id context-id status artifacts history metadata state)
   (make-instance 'a2a-task
