@@ -1,5 +1,5 @@
 (defsystem "a2a-protocol"
-  :version "0.8.1"
+  :version "0.8.2"
   :description "CLOS Agent2Agent protocol for cl-stack (A2A 1.0)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -7,10 +7,8 @@
                "secrets-protocol" "crypto-backend-ironclad"
                (:version "concurrency-protocol" "0.1.1")
                (:version "datetime-protocol" "0.8.0")
-               ;; wire types are stack-schema classes (#24)
-               (:version "schema-protocol" "0.3.6")
-               ;; slot names of schema slots (already under schema-protocol)
-               "closer-mop")
+               ;; wire types are stack-schema classes (#24); dump-field, :nil-is-absent (#39)
+               (:version "schema-protocol" "0.7.0"))
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"
@@ -29,7 +27,7 @@
                (:version "rove" "0.15.1")
                (:version "rove-fixtures" "0.1.2")
                ;; #24 contract: wire types are stack-schema classes
-               (:version "schema-protocol" "0.3.6"))
+               (:version "schema-protocol" "0.7.0"))
   :pathname "tests"
   :serial t
   :components ((:file "package")

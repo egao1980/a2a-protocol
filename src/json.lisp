@@ -86,18 +86,8 @@
 
 ;;; --- parts / message / artifact / task ------------------------------------
 
-(defun %wire (value)
-  "A DUMPed value as JSON data: lists become arrays (vectors). Copies."
-  (cond ((stringp value) value)
-        ((hash-table-p value)
-         (let ((h (make-hash-table :test 'equal)))
-           (maphash (lambda (k v) (setf (gethash k h) (%wire v))) value)
-           h))
-        ((or (consp value) (vectorp value)) (map 'vector #'%wire value))
-        (t value)))
-
 (defun %encode (object)
-  (%wire (stack-schema:dump object)))
+  (stack-schema:dump object))
 
 (defun %parse (class obj)
   "OBJ (decoded JSON) as an instance of the wire schema CLASS. A field that
@@ -249,23 +239,43 @@
 (defun decode-agent-skill (obj)
   (%parse 'agent-skill obj))
 
-(defun %card-interfaces (card)
-  (or (agent-card-supported-interfaces card)
-      (when (agent-card-url card)
-        (list (make-agent-interface (agent-card-url card))))
-      (%default-interfaces nil)))
-
 (defun encode-agent-card (card)
   "A2A 1.0: protocolVersion and url live on supportedInterfaces[], not the card root."
   (%encode card))
 
 (defun decode-agent-card (obj)
-  "A legacy root url, and no supportedInterfaces, makes one interface."
-  (let ((card (%parse 'agent-card obj)))
-    (unless (agent-card-supported-interfaces card)
-      (setf (agent-card-supported-interfaces card)
-            (%default-interfaces (agent-card-url card))))
-    card))
+  "A legacy root url, and no supportedInterfaces, makes one interface
+   (INITIALIZE-INSTANCE of AGENT-CARD)."
+  (%parse 'agent-card obj))
+
+;;; --- wire fields that need a mapping on DUMP ----------------------------
+
+(defmethod stack-schema:dump-field ((schema (eql 'a2a-message)) (slot (eql 'role)) value)
+  (role-to-wire value))
+
+(defmethod stack-schema:dump-field ((schema (eql 'a2a-message)) (slot (eql 'parts)) value)
+  (map 'vector #'encode-part value))
+
+(defmethod stack-schema:dump-field ((schema (eql 'a2a-artifact)) (slot (eql 'parts)) value)
+  (map 'vector #'encode-part value))
+
+(defmethod stack-schema:dump-field ((schema (eql 'task-status)) (slot (eql 'state)) value)
+  (task-state-to-wire value))
+
+(defmethod stack-schema:dump-field ((schema (eql 'agent-card)) (slot (eql 'supported-interfaces))
+                                    value)
+  (map 'vector #'encode-agent-interface (or value (%default-interfaces nil))))
+
+(defmethod stack-schema:dump-field ((schema (eql 'agent-card)) (slot (eql 'capabilities)) value)
+  (%encode-capabilities value))
+
+(defmethod stack-schema:dump-field ((schema (eql 'agent-card)) (slot (eql 'default-input-modes))
+                                    value)
+  (coerce (or value '("text/plain")) 'vector))
+
+(defmethod stack-schema:dump-field ((schema (eql 'agent-card)) (slot (eql 'default-output-modes))
+                                    value)
+  (coerce (or value '("text/plain")) 'vector))
 
 ;;; --- wire fields that need a mapping on PARSE ---------------------------
 

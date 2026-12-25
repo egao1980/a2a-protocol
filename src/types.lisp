@@ -35,20 +35,15 @@
 
 (stack-schema:defschema wire-object ()
   (:key-style :camel)
-  (:extra :ignore))
+  (:extra :ignore)
+  ;; NIL in an :optional slot is absent: DUMP omits it (#39)
+  (:nil-is-absent t))
 
 ;;; Wire base. Absent = unbound: DUMP omits it, a reader answers NIL.
 
 (defmethod slot-unbound (class (object wire-object) slot)
   (declare (ignore class slot))
   nil)
-
-(defmethod (setf c2mop:slot-value-using-class) :after
-  (value class (object wire-object) slot)
-  "NIL written to an :optional slot means absent: make it unbound."
-  (declare (ignore class))
-  (when (and (null value) (stack-schema:slot-optional-p slot))
-    (slot-makunbound object (c2mop:slot-definition-name slot))))
 
 (stack-schema:defschema agent-interface (wire-object)
   (url string :initform nil :accessor agent-interface-url)
@@ -97,15 +92,15 @@
   (description string :initform "A2A agent" :accessor agent-card-description)
   (version string :initform "0.1.0" :accessor agent-card-version)
   ;; A2A 1.0: protocolVersion and url live on supportedInterfaces[], not the root.
-  (supported-interfaces (list agent-interface) :initform nil :dump nil
+  (supported-interfaces (list agent-interface) :initform nil
                                                :accessor agent-card-supported-interfaces)
-  (capabilities t :initform (list :streaming t :push-notifications nil) :dump nil
+  (capabilities t :initform (list :streaming t :push-notifications nil)
                   :accessor agent-card-capabilities)
-  (default-input-modes (list string) :initform (list "text/plain") :dump nil
+  (default-input-modes (list string) :initform (list "text/plain")
     :accessor agent-card-default-input-modes)
-  (default-output-modes (list string) :initform (list "text/plain") :dump nil
+  (default-output-modes (list string) :initform (list "text/plain")
     :accessor agent-card-default-output-modes)
-  (skills (list agent-skill) :initform nil :dump nil :accessor agent-card-skills)
+  (skills (list agent-skill) :initform nil :accessor agent-card-skills)
   (documentation-url string :optional t :accessor agent-card-documentation-url)
   (icon-url string :optional t :accessor agent-card-icon-url)
   ;; securitySchemes: JSON object, name → scheme.
@@ -114,20 +109,16 @@
   (security (list t) :optional t :accessor agent-card-security)
   ;; legacy root url: read, never written
   (url string :optional t :dump nil :accessor agent-card-url)
-  (provider t :wire nil :initform nil :accessor agent-card-provider)
-  (:compute supported-interfaces (self)
-            (map 'vector #'encode-agent-interface (%card-interfaces self)))
-  (:compute capabilities (self)
-            (%encode-capabilities (agent-card-capabilities self)))
-  (:compute default-input-modes (self)
-            (coerce (or (agent-card-default-input-modes self) '("text/plain")) 'vector))
-  (:compute default-output-modes (self)
-            (coerce (or (agent-card-default-output-modes self) '("text/plain")) 'vector))
-  (:compute skills (self)
-            (map 'vector #'encode-agent-skill (agent-card-skills self))))
+  (provider t :wire nil :initform nil :accessor agent-card-provider))
 
 (defun %default-interfaces (url)
   (list (make-agent-interface (or url "http://127.0.0.1/"))))
+
+(defmethod initialize-instance :after ((card agent-card) &key)
+  "No supported interfaces given: one at the legacy root url, else at localhost."
+  (unless (agent-card-supported-interfaces card)
+    (setf (agent-card-supported-interfaces card)
+          (%default-interfaces (agent-card-url card)))))
 
 (defun make-agent-card (&key name description version supported-interfaces
                           capabilities default-input-modes default-output-modes
@@ -137,8 +128,7 @@
                  :name (or name "cl-stack-a2a")
                  :description (or description "A2A agent")
                  :version (or version "0.1.0")
-                 :supported-interfaces (or supported-interfaces
-                                           (%default-interfaces url))
+                 :supported-interfaces supported-interfaces
                  :capabilities (or capabilities '(:streaming t :push-notifications nil))
                  :default-input-modes (or default-input-modes '("text/plain"))
                  :default-output-modes (or default-output-modes '("text/plain"))
@@ -153,14 +143,12 @@
 ;;; --- message / part / artifact / task -------------------------------------
 
 (stack-schema:defschema a2a-part (wire-object)
-  (media-type string :optional t :aliases ("mimeType") :accessor a2a-part-media-type)
-  (metadata t :optional t :accessor a2a-part-metadata))
-
-(setf (documentation 'a2a-part 'type)
-      "A message or artifact part: A2A-TEXT-PART, A2A-FILE-PART or A2A-DATA-PART.
+  "A message or artifact part: A2A-TEXT-PART, A2A-FILE-PART or A2A-DATA-PART.
    These are STACK-SCHEMA:DEFSCHEMA classes: define a subclass with DEFSCHEMA,
    not DEFCLASS (that signals INVALID-SUPERCLASS). ENCODE-PART is inherited;
-   add a method for another wire shape.")
+   add a method for another wire shape."
+  (media-type string :optional t :aliases ("mimeType") :accessor a2a-part-media-type)
+  (metadata t :optional t :accessor a2a-part-metadata))
 
 ;;; A part is exactly one kind. Readers of the other kinds answer NIL.
 
@@ -202,14 +190,12 @@
                      :accessor a2a-message-id)
   (context-id string :optional t :aliases ("context_id") :accessor a2a-message-context-id)
   (task-id string :optional t :aliases ("task_id") :accessor a2a-message-task-id)
-  (role keyword :initform :user :dump nil :accessor a2a-message-role)
-  (parts list :initform nil :dump nil :accessor a2a-message-parts)
+  (role keyword :initform :user :accessor a2a-message-role)
+  (parts list :initform nil :accessor a2a-message-parts)
   (metadata t :optional t :accessor a2a-message-metadata)
   (extensions (list string) :optional t :accessor a2a-message-extensions)
   (reference-task-ids (list string) :optional t :aliases ("reference_task_ids")
-                                    :accessor a2a-message-reference-task-ids)
-  (:compute role (self) (role-to-wire (a2a-message-role self)))
-  (:compute parts (self) (map 'vector #'encode-part (a2a-message-parts self))))
+                                    :accessor a2a-message-reference-task-ids))
 
 (defun make-a2a-message (&key message-id context-id task-id (role :user) parts
                            metadata extensions reference-task-ids text)
@@ -233,10 +219,9 @@
                       :accessor a2a-artifact-id)
   (name string :optional t :accessor a2a-artifact-name)
   (description string :optional t :accessor a2a-artifact-description)
-  (parts list :initform nil :dump nil :accessor a2a-artifact-parts)
+  (parts list :initform nil :accessor a2a-artifact-parts)
   (metadata t :optional t :accessor a2a-artifact-metadata)
-  (extensions (list string) :optional t :accessor a2a-artifact-extensions)
-  (:compute parts (self) (map 'vector #'encode-part (a2a-artifact-parts self))))
+  (extensions (list string) :optional t :accessor a2a-artifact-extensions))
 
 (defun make-a2a-artifact (&key artifact-id name description parts metadata extensions)
   (make-instance 'a2a-artifact
@@ -248,14 +233,13 @@
                  :extensions extensions))
 
 (stack-schema:defschema task-status (wire-object)
-  (state keyword :initform :submitted :dump nil :accessor task-status-state)
+  (state keyword :initform :submitted :accessor task-status-state)
   (message a2a-message :optional t :accessor task-status-message)
   (timestamp string :optional t :accessor task-status-timestamp)
   ;; Internal real time the status was made or its state last changed: when a
   ;; terminal task became terminal, the start of its TASK-TTL (#18).
   (changed-at t :wire nil :initform (get-internal-real-time)
-                :accessor %task-status-changed-at)
-  (:compute state (self) (task-state-to-wire (task-status-state self))))
+                :accessor %task-status-changed-at))
 
 (defmethod (setf task-status-state) :before (state (status task-status))
   (unless (eq state (task-status-state status))
