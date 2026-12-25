@@ -23,12 +23,15 @@
                (:version "rpc-backend-http" "0.3.0")
                "http-server-backend-hunchentoot" "http-backend-async" "event-backend-libuv" "usocket"
                (:version "rove" "0.15.1")
-               (:version "rove-fixtures" "0.1.2"))
+               (:version "rove-fixtures" "0.1.2")
+               ;; #24 contract: wire types are stack-schema classes
+               (:version "schema-protocol" "0.3.6"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
                (:file "protocol-test")
-               (:file "retry-test"))
+               (:file "retry-test")
+               (:file "wire-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
