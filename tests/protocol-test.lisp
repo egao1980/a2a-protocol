@@ -300,10 +300,12 @@
         (ok (not (equal first-id second-id)))
         (ok (equal "" (gethash "nextPageToken" page2)))))))
 
-(deftest context-id-mismatch
-  (let* ((agent (%echo-agent))
+(deftest-parametrize context-id-mismatch
+    ((agent-fn) ('%input-required-agent) ('%echo-agent))
+  ;; Echo: the task may be terminal by the second send; still invalid-params (#25).
+  (let* ((agent (funcall agent-fn))
          (task (a2a-protocol:send-message
-                agent (a2a-protocol:make-a2a-message :text "keep") :blocking nil)))
+                agent (a2a-protocol:make-a2a-message :text "keep"))))
     (handler-case
         (progn
           (a2a-protocol:send-message
@@ -622,6 +624,23 @@
     (ok (signals (a2a-protocol:get-task agent id)
                  'a2a-protocol:a2a-task-not-found))))
 
+;;; #19: under a TTL, GetTask does not walk the whole store.
+(defun %get-task-seconds (store-size)
+  (let* ((agent (a2a-protocol:make-a2a-agent :task-ttl 600 :max-tasks nil))
+         (id (a2a-protocol:a2a-task-id
+              (a2a-protocol:send-message agent (a2a-protocol:make-a2a-message :text "x")))))
+    (loop repeat (1- store-size)
+          do (a2a-protocol:send-message agent (a2a-protocol:make-a2a-message :text "x")))
+    (let ((start (get-internal-real-time)))
+      (loop repeat 2000 do (a2a-protocol:get-task agent id))
+      (/ (- (get-internal-real-time) start) internal-time-units-per-second 1.0))))
+
+(deftest task-ttl-get-task-does-not-scan-the-store
+  (let ((small (%get-task-seconds 10))
+        (large (%get-task-seconds 20000)))
+    (ok (< large (+ (* 20 small) 0.05))
+        (format nil "2000 GetTask: ~,3fs on 20000 tasks, ~,3fs on 10" large small))))
+
 (deftest return-immediately-runs-the-handler-in-the-background
   (let* ((calls 0)
          (agent (a2a-protocol:make-a2a-agent
@@ -683,3 +702,131 @@
     (ng (nth-value 1 (gethash "securitySchemes"
                               (a2a-protocol:encode-agent-card
                                (a2a-protocol:make-agent-card :name "open")))))))
+
+;;; #27: a message result completes its task in every mode.
+(defun %message-agent ()
+  (a2a-protocol:make-a2a-agent
+   :handler (lambda (agent message task &key)
+              (declare (ignore agent message task))
+              (a2a-protocol:make-a2a-message :role :agent :text "hi"))))
+
+(deftest-parametrize message-result-completes-the-task
+    ((mode) (:blocking) (:streaming))
+  (let* ((agent (%message-agent))
+         (message (a2a-protocol:make-a2a-message :text "x")))
+    (ecase mode
+      (:blocking (a2a-protocol:send-message agent message))
+      (:streaming (a2a-protocol:stream-message agent message)))
+    (let ((task (a2a-protocol:get-task agent (a2a-protocol:a2a-message-task-id message))))
+      (ok (eq :completed (a2a-protocol:a2a-task-state task)))
+      (ok (equal "hi" (a2a-protocol:message-text
+                       (a2a-protocol:task-status-message
+                        (a2a-protocol:a2a-task-status task))))))))
+
+;;; #31: GetTask over the wire goes through the GET-TASK generic function.
+(defclass get-task-agent (a2a-protocol:a2a-agent) ())
+
+(defmethod a2a-protocol:get-task ((agent get-task-agent) task-id &key history-length)
+  (declare (ignore history-length))
+  (a2a-protocol:make-a2a-task :id task-id :context-id "from-the-method"
+                              :state :working))
+
+(deftest dispatch-get-task-calls-the-generic-function
+  (let ((result (a2a-protocol:dispatch-a2a-method
+                 (make-instance 'get-task-agent) "GetTask"
+                 (a2a-protocol:json-object "id" "t-1"))))
+    (ok (equal "t-1" (gethash "id" result)))
+    (ok (equal "from-the-method" (gethash "contextId" result)))))
+
+;;; #30: a wrong-typed param is invalid-params, not a type error.
+(deftest-parametrize wrong-typed-params-are-invalid-params
+    ((method params)
+     ("ListTasks" (a2a-protocol:json-object "pageSize" "ten"))
+     ("ListTasks" (a2a-protocol:json-object "statusTimestampAfter" 5))
+     ("ListTasks" (a2a-protocol:json-object "statusTimestampAfter" "yesterday"))
+     ("ListTasks" (a2a-protocol:json-object "historyLength" "x"))
+     ("ListTasks" (a2a-protocol:json-object "historyLength" -1))
+     ("ListTasks" (a2a-protocol:json-object "pageToken" "abc"))
+     ("ListTasks" (a2a-protocol:json-object "contextId" 7))
+     ("GetTask" (a2a-protocol:json-object "id" "t" "historyLength" "x"))
+     ("GetTask" (a2a-protocol:json-object "id" "t" "historyLength" -1))
+     ("GetTask" (a2a-protocol:json-object "id" 42))
+     ("ListTasks" (vector 1 2))
+     ("ListTasks" "params"))
+  (let ((code (handler-case
+                  (progn (a2a-protocol:dispatch-a2a-method (%echo-agent) method params)
+                    :no-error)
+                (a2a-protocol:a2a-error (c) (a2a-protocol:a2a-error-code c))
+                (error (c) (type-of c)))))
+    (ok (eql rpc-protocol:+invalid-params+ code) (format nil "~a: ~s" method code))))
+
+;;; #29: a cancel during a running handler is final.
+(defun %gated-agent (finish)
+  "An agent whose handler waits until the returned gate opens, then calls FINISH
+   with the task."
+  (let* ((open nil)
+         (agent (a2a-protocol:make-a2a-agent
+                 :handler (lambda (agent message task &key)
+                            (declare (ignore agent message))
+                            (loop repeat 200 until open do (sleep 0.01))
+                            (funcall finish task)))))
+    (values agent (lambda () (setf open t)))))
+
+(defun %await-state (agent id state)
+  (loop repeat 200
+        for now = (a2a-protocol:a2a-task-state (a2a-protocol:get-task agent id))
+        until (eq now state)
+        do (sleep 0.01)
+        finally (return now)))
+
+(deftest-parametrize cancel-survives-the-running-handler
+    ((finish)
+     ((lambda (task) (setf (a2a-protocol:a2a-task-state task) :completed) task))
+     ((lambda (task) (declare (ignore task))
+        (a2a-protocol:make-a2a-message :role :agent :text "done")))
+     ((lambda (task) (declare (ignore task)) (error "late failure"))))
+  (multiple-value-bind (agent open-gate) (%gated-agent finish)
+    (let ((id (a2a-protocol:a2a-task-id
+               (a2a-protocol:send-message
+                agent (a2a-protocol:make-a2a-message :text "x") :blocking nil))))
+      (%await-state agent id :working)
+      (ok (eq :canceled (a2a-protocol:a2a-task-state (a2a-protocol:cancel-task agent id))))
+      (progn (funcall open-gate) (sleep 0.3))
+      (ok (eq :canceled (a2a-protocol:a2a-task-state (a2a-protocol:get-task agent id)))))))
+
+;;; #35: order by when the status changed, not by whole-second strings.
+(deftest list-tasks-pages-tasks-of-one-second
+  (let* ((agent (a2a-protocol:make-a2a-agent))
+         (created (loop repeat 120
+                        collect (a2a-protocol:a2a-task-id
+                                 (a2a-protocol:send-message
+                                  agent (a2a-protocol:make-a2a-message :text "x"))))))
+    (let ((seen '())
+          (token ""))
+      (loop for page = (a2a-protocol:list-tasks agent :page-size 50 :page-token token)
+            do (dolist (task (getf page :tasks))
+                 (push (a2a-protocol:a2a-task-id task) seen))
+               (setf token (getf page :next-page-token))
+            until (equal token ""))
+      (ok (equal created seen)
+          "newest first, every task once, oldest last"))))
+
+(defun %rfc3339-in-plus-one (unix-seconds)
+  "UNIX-SECONDS as local time at +01:00, whole seconds."
+  (multiple-value-bind (sec min hour day month year)
+      (decode-universal-time (+ unix-seconds 2208988800 3600) 0)
+    (format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0d+01:00"
+            year month day hour min sec)))
+
+(deftest status-timestamp-after-compares-instants
+  (let* ((agent (a2a-protocol:make-a2a-agent))
+         (now (datetime-protocol:instant-seconds (datetime-protocol:now))))
+    (a2a-protocol:send-message agent (a2a-protocol:make-a2a-message :text "x"))
+    (flet ((after (unix)
+             (gethash "totalSize"
+                      (a2a-protocol:dispatch-a2a-method
+                       agent "ListTasks"
+                       (a2a-protocol:json-object
+                        "statusTimestampAfter" (%rfc3339-in-plus-one unix))))))
+      (ok (eql 1 (after (- now 60))) "a minute before, at +01:00: listed")
+      (ok (eql 0 (after (+ now 60))) "a minute after, at +01:00: not listed"))))

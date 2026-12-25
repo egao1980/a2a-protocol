@@ -79,7 +79,18 @@
   (cond
     ((hash-table-p params) params)
     ((null params) (json-object))
-    (t (json-object))))
+    (t (signal-a2a-error :message "params must be an object"
+                         :code rpc-protocol:+invalid-params+))))
+
+(defun %param (params key type)
+  "KEY's value in PARAMS when it is of TYPE, NIL when absent; anything else
+   is invalid-params naming KEY (#30)."
+  (let ((value (param params key)))
+    (if (or (null value) (typep value type))
+        value
+        (signal-a2a-error
+         :message (format nil "~a must be of type ~(~s~), got ~s" key type value)
+         :code rpc-protocol:+invalid-params+))))
 
 (defun %canonical-method (method)
   (cond
@@ -134,38 +145,46 @@
   (remhash id (a2a-agent-tasks agent))
   (remhash id (%a2a-agent-owners agent)))
 
+(defun %task-expired-p (agent task now)
+  "True when TASK has been terminal more than AGENT's TASK-TTL seconds at
+   internal real time NOW, counted from when its status went terminal."
+  (let ((ttl (a2a-agent-task-ttl agent))
+        (status (a2a-task-status task)))
+    (and ttl
+         (terminal-state-p (task-status-state status))
+         (> (- now (%task-status-changed-at status))
+            (* ttl internal-time-units-per-second)))))
+
 (defun %drop-expired (agent)
-  "Under the store lock, when the agent has a TASK-TTL: drop each task that
-   has been terminal more than TASK-TTL seconds, counted from when its status
-   went terminal, accessed or not (#18)."
-  (let ((ttl (a2a-agent-task-ttl agent)))
-    (when ttl
-      (let ((now (get-internal-real-time))
-            (limit (* ttl internal-time-units-per-second))
-            (expired '()))
+  "Under the store lock, when the agent has a TASK-TTL: drop each expired
+   task (#18). The full scan runs at most once per TASK-TTL (#19); lookups
+   check their own task with %TASK-EXPIRED-P."
+  (let ((ttl (a2a-agent-task-ttl agent))
+        (now (get-internal-real-time)))
+    (when (and ttl
+               (>= (- now (%a2a-agent-swept-at agent))
+                   (* ttl internal-time-units-per-second)))
+      (setf (%a2a-agent-swept-at agent) now)
+      (let ((expired '()))
         (maphash (lambda (id task)
-                   (let ((status (a2a-task-status task)))
-                     (when (and (terminal-state-p (task-status-state status))
-                                (> (- now (%task-status-changed-at status)) limit))
-                       (push id expired))))
+                   (when (%task-expired-p agent task now)
+                     (push id expired)))
                  (a2a-agent-tasks agent))
         (dolist (id expired)
           (%drop-task agent id))))))
 
 (defun %evict-one-terminal (agent)
-  "Under the store lock: drop the terminal task with the oldest status
-   timestamp. T when one was dropped."
-  (let ((victim nil)
-        (stamp nil))
+  "Under the store lock: drop the terminal task whose status changed first.
+   T when one was dropped."
+  (let ((victim nil))
     (maphash (lambda (id task)
-               (when (terminal-state-p (a2a-task-state task))
-                 (let ((ts (or (task-status-timestamp (a2a-task-status task)) "")))
-                   (when (or (null victim) (string< ts stamp))
-                     (setf victim id
-                           stamp ts)))))
+               (declare (ignore id))
+               (when (and (terminal-state-p (a2a-task-state task))
+                          (or (null victim) (%newer-task-p victim task)))
+                 (setf victim task)))
              (a2a-agent-tasks agent))
     (when victim
-      (%drop-task agent victim)
+      (%drop-task agent (a2a-task-id victim))
       t)))
 
 (defun %store-task (agent task)
@@ -196,26 +215,34 @@
   (let ((task nil)
         (visible nil))
     (%with-store (agent)
-                 (%drop-expired agent)
-                 (multiple-value-bind (found present) (gethash task-id (a2a-agent-tasks agent))
-                   (when (and present
-                              (equal (gethash task-id (%a2a-agent-owners agent))
-                                     *a2a-principal*))
-                     (setf task found
-                           visible t))))
+      (multiple-value-bind (found present) (gethash task-id (a2a-agent-tasks agent))
+        (when (and present
+                   (%task-expired-p agent found (get-internal-real-time)))
+          (%drop-task agent task-id)
+          (setf present nil))
+        (when (and present
+                   (equal (gethash task-id (%a2a-agent-owners agent))
+                          *a2a-principal*))
+          (setf task found
+                visible t))))
     (or (and visible task)
         (signal-a2a-error
          :message (format nil "task ~s not found" task-id)
          :code +a2a-error-task-not-found+))))
 
 (defun %owned-tasks (agent)
-  (let ((out nil))
+  (let ((out nil)
+        (expired nil)
+        (now (get-internal-real-time)))
     (%with-store (agent)
-                 (%drop-expired agent)
-                 (maphash (lambda (id task)
-                            (when (equal (gethash id (%a2a-agent-owners agent)) *a2a-principal*)
-                              (push task out)))
-                          (a2a-agent-tasks agent)))
+      (maphash (lambda (id task)
+                 (cond ((%task-expired-p agent task now)
+                        (push id expired))
+                       ((equal (gethash id (%a2a-agent-owners agent)) *a2a-principal*)
+                        (push task out))))
+               (a2a-agent-tasks agent))
+      (dolist (id expired)
+        (%drop-task agent id)))
     out))
 
 (defun %copy-task (task)
@@ -234,23 +261,45 @@
   "Replace TASK's status object (snapshots keep theirs)."
   (setf (a2a-task-status task) (make-task-status state :message message)))
 
+(defun %transition-task (agent task state &key message)
+  "Under the store lock: TASK goes to STATE unless it is terminal already; a
+   terminal state is final (#29). True when the transition applied."
+  (%with-store (agent)
+    (unless (terminal-state-p (a2a-task-state task))
+      (%set-task-state task state :message message)
+      t)))
+
+(defun %commit-task (agent result)
+  "Store RESULT, the task a handler returned. When the stored task of that id
+   went terminal meanwhile (a cancel), that one stays (#29). Returns the
+   stored task."
+  (let ((id (a2a-task-id result))
+        (present nil)
+        (kept nil))
+    (%with-store (agent)
+      (multiple-value-bind (live found) (gethash id (a2a-agent-tasks agent))
+        (setf present found
+              kept (if (and found (terminal-state-p (a2a-task-state live)))
+                       live
+                       result))
+        (when found
+          (setf (gethash id (a2a-agent-tasks agent)) kept))))
+    (if present kept (%store-task agent result))))
+
 (defun %run-handler-into-task (agent message task)
   "Background half of a non-blocking send: TASK goes working, then to the
    handler's result. Nobody waits for this call, so any error ends here: it
    is reported with WARN and TASK goes failed, its status message the
-   condition's text. A task canceled before the run starts is left alone."
-  (unless (terminal-state-p (a2a-task-state task))
+   condition's text. A task canceled before or during the run stays canceled."
+  (when (%transition-task agent task :working)
     (handler-case
-        (progn
-          (%set-task-state task :working)
-          (let ((result (%run-handler agent message task)))
-            (cond
-              ((typep result 'a2a-task) (%store-task agent result))
-              ((typep result 'a2a-message)
-               (%set-task-state task :completed :message result))
-              (t (%set-task-state task :failed)))))
+        (let ((result (%run-handler agent message task)))
+          (typecase result
+            (a2a-task (%commit-task agent result))
+            (a2a-message (%transition-task agent task :completed :message result))
+            (t (%transition-task agent task :failed))))
       (error (condition)
-        (%fail-task task condition)
+        (%fail-task agent task condition)
         (warn "A2A task ~a failed in the background: ~a"
               (a2a-task-id task) condition)))))
 
@@ -294,7 +343,7 @@
               (%release-runner agent)))))))
 
 (defun %require-task-id (params)
-  (or (param params "id")
+  (or (%param params "id" 'string)
       (signal-a2a-error :message "missing task id"
                         :code rpc-protocol:+invalid-params+)))
 
@@ -308,10 +357,11 @@
                  :parts (list (make-text-part text)))))
     task))
 
-(defun %fail-task (task condition)
-  "TASK goes failed; its status message (role agent) is CONDITION's text."
-  (%set-task-state
-   task :failed
+(defun %fail-task (agent task condition)
+  "TASK goes failed unless it is terminal; its status message (role agent) is
+   CONDITION's text."
+  (%transition-task
+   agent task :failed
    :message (make-a2a-message :role :agent
                               :task-id (a2a-task-id task)
                               :context-id (a2a-task-context-id task)
@@ -330,19 +380,20 @@
              (handler-bind ((error (lambda (condition)
                                      (unless (typep condition 'a2a-error)
                                        (setf failure condition)))))
-               (restart-case (funcall fn agent message task)
+               (restart-case (funcall fn agent message (%copy-task task))
                  (use-value (value)
                    :report "Use a value as the handler's result"
                    :interactive %read-replacement
                    value)))
            (setf returned t))
       (when (and failure (not returned))
-        (%fail-task task failure)))))
+        (%fail-task agent task failure)))))
 
 (defun %history-length (params)
   (let ((cfg (param params "configuration")))
-    (or (param params "historyLength")
-        (param cfg "historyLength"))))
+    (or (%param params "historyLength" '(integer 0))
+        (and (hash-table-p cfg)
+             (%param cfg "historyLength" '(integer 0))))))
 
 (defun %return-immediately (params blocking)
   (let ((cfg (param params "configuration")))
@@ -355,24 +406,27 @@
   (let* ((existing-id (a2a-message-task-id message))
          (task (if existing-id
                    (let ((found (%find-task agent existing-id)))
-                     (when (terminal-state-p (a2a-task-state found))
-                       (signal-a2a-error
-                              :message "task is in a terminal state"
-                              :code +a2a-error-unsupported-operation+))
+                     ;; Params first: a wrong contextId is invalid-params
+                     ;; whatever state the task is in (#25).
                      (let ((msg-ctx (a2a-message-context-id message))
                            (task-ctx (a2a-task-context-id found)))
                        (when (and msg-ctx task-ctx (not (equal msg-ctx task-ctx)))
                          (signal-a2a-error
-                                :message "contextId does not match task"
-                                :code rpc-protocol:+invalid-params+)))
+                          :message "contextId does not match task"
+                          :code rpc-protocol:+invalid-params+)))
+                     (when (terminal-state-p (a2a-task-state found))
+                       (signal-a2a-error
+                        :message "task is in a terminal state"
+                        :code +a2a-error-unsupported-operation+))
                      found)
                    (make-a2a-task
                     :context-id (or (a2a-message-context-id message)
                                     (make-id "ctx"))
                     :state :submitted))))
-    (setf (a2a-message-task-id message) (a2a-task-id task)
-          (a2a-message-context-id message) (a2a-task-context-id task)
-          (a2a-task-history task) (append (a2a-task-history task) (list message)))
+    (%with-store (agent)
+      (setf (a2a-message-task-id message) (a2a-task-id task)
+            (a2a-message-context-id message) (a2a-task-context-id task)
+            (a2a-task-history task) (append (a2a-task-history task) (list message))))
     (%store-task agent task)))
 
 (defun %apply-history-length (task history-length)
@@ -397,72 +451,98 @@
     (if (not blocking)
         (progn
           ;; The handler runs in the background; the caller polls GetTask.
-          (%set-task-state task :submitted)
+          (%transition-task agent task :submitted)
           (let ((snapshot (%copy-task task)))
             (handler-case (%run-detached agent message task)
               (a2a-error (c)
-                (%set-task-state task :rejected)
+                (%transition-task agent task :rejected)
                 (error c)))
             snapshot))
         (let ((result (%run-handler agent message task)))
           (cond
             ((typep result 'a2a-task)
-             (%store-task agent result))
+             (%commit-task agent result))
             ((typep result 'a2a-message)
+             (%transition-task agent task :completed :message result)
              result)
             (t
              (signal-a2a-error
               :message "handler must return a task or message"
               :code +a2a-error-invalid-agent-response+)))))))
 
-(defmethod stream-message ((agent a2a-agent) message &key on-event)
+(defun %require-streaming (agent)
   (unless (a2a-agent-streaming-p agent)
     (signal-a2a-error :message "streaming is not supported"
-                      :code +a2a-error-unsupported-operation+))
+                      :code +a2a-error-unsupported-operation+)))
+
+(defmethod stream-message ((agent a2a-agent) message &key on-event)
+  (%require-streaming agent)
   (let* ((task (%prepare-task agent message)))
-    (setf (a2a-task-state task) :working)
-    (%store-task agent task)
+    (%transition-task agent task :working)
     (let ((events (list (encode-stream-event :task task)))
           (result (%run-handler agent message task)))
       (cond
         ((typep result 'a2a-message)
+         (%transition-task agent task :completed :message result)
          (let ((ev (encode-stream-event :message result)))
            (when on-event (funcall on-event ev))
            (make-a2a-stream-result (list ev))))
         ((typep result 'a2a-task)
-         (%store-task agent result)
-         (when (a2a-task-artifacts result)
-           (push (encode-stream-event :artifact-update result :last-chunk t) events))
-         (push (encode-stream-event :status-update result) events)
+         (let ((stored (%commit-task agent result)))
+           (when (a2a-task-artifacts stored)
+             (push (encode-stream-event :artifact-update stored :last-chunk t) events))
+           (push (encode-stream-event :status-update stored) events))
          (let ((ordered (nreverse events)))
            (when on-event
              (mapc on-event ordered))
            (make-a2a-stream-result ordered)))
         (t
          (signal-a2a-error
-                :message "handler must return a task or message"
-                :code +a2a-error-invalid-agent-response+))))))
+          :message "handler must return a task or message"
+          :code +a2a-error-invalid-agent-response+))))))
 
 (defmethod get-task ((agent a2a-agent) task-id &key history-length)
+  (check-type history-length (or null (integer 0)))
   ;; Copy history slice without mutating stored task.
   (%apply-history-length (%copy-task (%find-task agent task-id)) history-length))
 
-(defun %task-timestamp (task)
-  (or (task-status-timestamp (a2a-task-status task)) ""))
+(defun %newer-task-p (a b)
+  "True when A's status changed after B's; the task id breaks a tie (#35)."
+  (let ((ta (%task-status-changed-at (a2a-task-status a)))
+        (tb (%task-status-changed-at (a2a-task-status b))))
+    (or (> ta tb)
+        (and (= ta tb) (string> (a2a-task-id a) (a2a-task-id b))))))
+
+(defun %status-after-p (task instant)
+  "True when TASK's status timestamp is an instant after INSTANT; a missing or
+   unreadable timestamp is not."
+  (let ((stamp (task-status-timestamp (a2a-task-status task))))
+    (and (stringp stamp)
+         (handler-case (datetime-protocol:< instant (datetime-protocol:parse-rfc3339 stamp))
+           (datetime-protocol:datetime-parse-error () nil)))))
 
 (defmethod list-tasks ((agent a2a-agent) &key context-id status page-size page-token
                                            history-length include-artifacts
                                            status-timestamp-after)
   (declare (ignore include-artifacts))
-  (let* ((all (loop for task in (%owned-tasks agent)
+  (check-type page-size (or null integer))
+  (check-type history-length (or null (integer 0)))
+  (let* ((after (when status-timestamp-after
+                  (handler-case (datetime-protocol:parse-rfc3339 status-timestamp-after)
+                    (datetime-protocol:datetime-parse-error ()
+                      (signal-a2a-error
+                       :message (format nil "statusTimestampAfter ~s is not RFC 3339"
+                                        status-timestamp-after)
+                       :code rpc-protocol:+invalid-params+)))))
+         (all (loop for task in (%owned-tasks agent)
                     when (and (or (null context-id)
                                   (equal context-id (a2a-task-context-id task)))
                               (or (null status)
                                   (eq status (a2a-task-state task)))
-                              (or (null status-timestamp-after)
-                                  (string> (%task-timestamp task) status-timestamp-after)))
+                              (or (null after)
+                                  (%status-after-p task after)))
                       collect task))
-         (all (sort all #'string> :key #'%task-timestamp))
+         (all (sort all #'%newer-task-p))
          (size (or page-size 50))
          (size (min 100 (max 1 size)))
          (start (if (and page-token (stringp page-token) (plusp (length page-token)))
@@ -470,8 +550,8 @@
                     0))
          (start (min (max 0 start) (length all)))
          (rest (nthcdr start all))
-         (page (subseq rest 0 (min size (length rest))))
-         (next (when (> (length rest) size)
+         (page (loop repeat size for task in rest collect task))
+         (next (when (nthcdr size rest)
                  (princ-to-string (+ start size)))))
     (list :tasks (mapcar (lambda (task)
                            (%apply-history-length (%copy-task task) history-length))
@@ -482,17 +562,14 @@
 
 (defmethod cancel-task ((agent a2a-agent) task-id &key)
   (let ((task (%find-task agent task-id)))
-    (when (terminal-state-p (a2a-task-state task))
+    (unless (%transition-task agent task :canceled)
       (signal-a2a-error
-             :message "task is not cancelable"
-             :code +a2a-error-task-not-cancelable+))
-    (setf (a2a-task-state task) :canceled)
-    (%store-task agent task)))
+       :message "task is not cancelable"
+       :code +a2a-error-task-not-cancelable+))
+    task))
 
 (defmethod resubscribe-task ((agent a2a-agent) task-id &key on-event)
-  (unless (a2a-agent-streaming-p agent)
-    (signal-a2a-error :message "streaming is not supported"
-                      :code +a2a-error-unsupported-operation+))
+  (%require-streaming agent)
   (let ((task (%find-task agent task-id)))
     (when (terminal-state-p (a2a-task-state task))
       (signal-a2a-error
@@ -529,6 +606,13 @@
    "pageSize" (getf plist :page-size)
    "totalSize" (getf plist :total-size)))
 
+(defun %message-param (params)
+  "The decoded \"message\" of PARAMS, or invalid-params."
+  (decode-message
+   (or (param params "message")
+       (signal-a2a-error :message "missing message"
+                         :code rpc-protocol:+invalid-params+))))
+
 (defun dispatch-a2a-method (agent method params &key protocol-version (principal *a2a-principal*))
   "HANDLER for rpc-serve. METHOD is a string. Returns a JSON-able result
    or an a2a-stream-result for streaming methods. PRINCIPAL is the caller as
@@ -544,39 +628,36 @@
               :message (format nil "unknown A2A method ~s" method)))
      (ecase op
        (:send-message
-        (let* ((raw (or (param params "message")
-                        (signal-a2a-error :message "missing message"
-                                          :code rpc-protocol:+invalid-params+)))
-               (message (decode-message raw))
+        (let* ((message (%message-param params))
                (blocking (not (%return-immediately params :default)))
                (result (send-message agent message :blocking blocking)))
           (encode-send-result result)))
        (:stream-message
-        (unless (a2a-agent-streaming-p agent)
-          (signal-a2a-error :message "streaming is not supported"
-                            :code +a2a-error-unsupported-operation+))
-        (let* ((raw (or (param params "message")
-                        (signal-a2a-error :message "missing message"
-                                          :code rpc-protocol:+invalid-params+)))
-               (message (decode-message raw)))
-          (stream-message agent message)))
+        (stream-message agent (%message-param params)))
        (:get-task
-        (encode-task (%find-task agent (%require-task-id params))
-                     :history-length (%history-length params)))
+        (encode-task (get-task agent (%require-task-id params)
+                               :history-length (%history-length params))))
        (:list-tasks
-        (let ((status (let ((s (param params "status")))
-                        (when s (task-state-from-wire s)))))
+        (let ((status (let ((s (%param params "status" 'string)))
+                        (when s (task-state-from-wire s))))
+              (history-length (%history-length params))
+              (include-artifacts (and (param params "includeArtifacts") t))
+              (page-token (%param params "pageToken" 'string)))
+          (when (and page-token (plusp (length page-token))
+                     (not (every #'digit-char-p page-token)))
+            (signal-a2a-error :message (format nil "pageToken ~s is not valid" page-token)
+                              :code rpc-protocol:+invalid-params+))
           (%encode-list-result
            (list-tasks agent
-                       :context-id (param params "contextId")
+                       :context-id (%param params "contextId" 'string)
                        :status status
-                       :page-size (param params "pageSize")
-                       :page-token (param params "pageToken")
-                       :history-length (%history-length params)
-                       :include-artifacts (param params "includeArtifacts")
-                       :status-timestamp-after (param params "statusTimestampAfter"))
-           (and (param params "includeArtifacts") t)
-           (%history-length params))))
+                       :page-size (%param params "pageSize" 'integer)
+                       :page-token page-token
+                       :history-length history-length
+                       :include-artifacts include-artifacts
+                       :status-timestamp-after (%param params "statusTimestampAfter" 'string))
+           include-artifacts
+           history-length)))
        (:cancel-task
         (encode-task (cancel-task agent (%require-task-id params))))
        (:subscribe

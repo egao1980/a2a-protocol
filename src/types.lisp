@@ -213,10 +213,8 @@ changed: when a terminal task became terminal, the start of its TASK-TTL (#18)."
     (setf (slot-value status 'changed-at) (get-internal-real-time))))
 
 (defun iso8601-now ()
-  (multiple-value-bind (sec min hour day month year)
-      (decode-universal-time (get-universal-time) 0)
-    (format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ"
-            year month day hour min sec)))
+  "Now as RFC 3339 in UTC, with the fraction of the second (#35)."
+  (datetime-protocol:print-rfc3339 (datetime-protocol:now)))
 
 (defun make-task-status (state &key message timestamp)
   (make-instance 'task-status
@@ -278,7 +276,8 @@ changed: when a terminal task became terminal, the start of its TASK-TTL (#18)."
    (task-ttl :initarg :task-ttl :accessor a2a-agent-task-ttl :initform nil
              :documentation "Seconds a terminal task is kept, or NIL (no limit).
    An expired terminal task is dropped on the next access or insert.")
-   ;; Task id → internal real time the store first saw the task terminal.
+   ;; Internal real time of the last full TTL sweep (#19).
+   (swept-at :initform (get-internal-real-time) :accessor %a2a-agent-swept-at)
    (executor :initarg :executor :accessor a2a-agent-executor :initform nil
              :documentation "Function of one thunk that runs a non-blocking
    send's handler off the request. NIL: a new thread (concurrency-protocol).")

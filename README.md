@@ -54,6 +54,14 @@ CI: canned [`cl-repository`](https://github.com/egao1980/cl-repository) (`test-s
 
 ## Changes
 
+- 0.7.0:
+  - a handler's message result completes its task in blocking and streaming sends too (#27)
+  - a terminal state is final: a cancel during a running handler stays canceled; the handler works on a copy of the task (#29)
+  - wrong-typed params (`pageSize`, `historyLength`, `statusTimestampAfter`, `pageToken`, `id`, non-object params) answer -32602 (#30)
+  - `GetTask` over the wire calls the `get-task` generic function (#31)
+  - status timestamps are RFC 3339 with fractions (datetime-protocol); `ListTasks` orders by status change, `statusTimestampAfter` compares instants (#35)
+  - `:task-ttl` no longer scans the whole store on each lookup (#19)
+  - a wrong `contextId` is invalid-params whatever the task's state (#25)
 - 0.6.0 (#23): no `retry` restart around the local agent (it ran the handler twice); `with-auto-retry` is bounded by `*a2a-retry-policy*` and no longer retries an agent's answer such as task-not-found; a handler's error is kept on the failed task; `*read-eval*` is off in the interactive `use-value`; the eight operations are documented and come from one `define-a2a-operation`. The restart wrapper is now on `a2a-backend`, not on every object: a backend must subclass it to get the restarts.
 
 - 0.5.1: `:task-ttl` counts from the terminal transition, not from the store's first look; a task completed in the background and never read expires on time (#18).
