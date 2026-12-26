@@ -239,7 +239,9 @@
   ;; Internal real time the status was made or its state last changed: when a
   ;; terminal task became terminal, the start of its TASK-TTL (#18).
   (changed-at t :wire nil :initform (get-internal-real-time)
-                :accessor %task-status-changed-at))
+                :accessor %task-status-changed-at)
+  ;; The store assigns a strict order even when the TTL clock ties (#44).
+  (change-order t :wire nil :initform 0 :accessor %task-status-change-order))
 
 (defmethod (setf task-status-state) :before (state (status task-status))
   (unless (eq state (task-status-state status))
@@ -302,6 +304,7 @@
    (tasks :initarg :tasks :accessor a2a-agent-tasks
           :initform (make-hash-table :test 'equal))
    (owners :initform (make-hash-table :test 'equal) :reader %a2a-agent-owners)
+   (change-counter :initform 0 :accessor %a2a-agent-change-counter)
    (lock :initform (concurrency-protocol:make-lock :name "a2a-agent tasks")
          :reader %a2a-agent-lock)
    (max-tasks :initarg :max-tasks :accessor a2a-agent-max-tasks :initform 10000
