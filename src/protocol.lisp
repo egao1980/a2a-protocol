@@ -161,23 +161,30 @@
       (%drop-task agent (a2a-task-id victim))
       t)))
 
+(defun %record-status-change (agent task)
+  "Under the store lock, order a newly stored status independently of its TTL."
+  (setf (%task-status-change-order (a2a-task-status task))
+        (incf (%a2a-agent-change-counter agent))))
+
 (defun %store-task (agent task)
   "Store TASK. A new id is owned by *A2A-PRINCIPAL*; a full store drops its
    oldest terminal task or refuses the new one."
   (let ((id (a2a-task-id task))
         (full nil))
     (%with-store (agent)
-                 (let ((tasks (a2a-agent-tasks agent))
-                       (limit (a2a-agent-max-tasks agent)))
-                   (%drop-expired agent)
-                   (unless (nth-value 1 (gethash id tasks))
-                     (if (and limit
-                              (>= (hash-table-count tasks) limit)
-                              (not (%evict-one-terminal agent)))
-                         (setf full t)
-                         (setf (gethash id (%a2a-agent-owners agent)) *a2a-principal*)))
-                   (unless full
-                     (setf (gethash id tasks) task))))
+      (let ((tasks (a2a-agent-tasks agent))
+            (limit (a2a-agent-max-tasks agent)))
+        (%drop-expired agent)
+        (unless (nth-value 1 (gethash id tasks))
+          (if (and limit
+                   (>= (hash-table-count tasks) limit)
+                   (not (%evict-one-terminal agent)))
+              (setf full t)
+              (progn
+                (%record-status-change agent task)
+                (setf (gethash id (%a2a-agent-owners agent)) *a2a-principal*))))
+        (unless full
+          (setf (gethash id tasks) task))))
     (when full
       (signal-a2a-error :message "task store is full"
                         :code rpc-protocol:+internal-error+))
@@ -241,6 +248,7 @@
   (%with-store (agent)
     (unless (terminal-state-p (a2a-task-state task))
       (%set-task-state task state :message message)
+      (%record-status-change agent task)
       t)))
 
 (defun %commit-task (agent result)
@@ -256,7 +264,8 @@
               kept (if (and found (terminal-state-p (a2a-task-state live)))
                        live
                        result))
-        (when found
+        (when (and found (not (eq kept live)))
+          (%record-status-change agent kept)
           (setf (gethash id (a2a-agent-tasks agent)) kept))))
     (if present kept (%store-task agent result))))
 
@@ -481,11 +490,9 @@
   (%apply-history-length (%copy-task (%find-task agent task-id)) history-length))
 
 (defun %newer-task-p (a b)
-  "True when A's status changed after B's; the task id breaks a tie (#35)."
-  (let ((ta (%task-status-changed-at (a2a-task-status a)))
-        (tb (%task-status-changed-at (a2a-task-status b))))
-    (or (> ta tb)
-        (and (= ta tb) (string> (a2a-task-id a) (a2a-task-id b))))))
+  "True when the agent recorded A's status after B's."
+  (> (%task-status-change-order (a2a-task-status a))
+     (%task-status-change-order (a2a-task-status b))))
 
 (defun %status-after-p (task instant)
   "True when TASK's status timestamp is an instant after INSTANT; a missing or

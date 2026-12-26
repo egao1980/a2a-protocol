@@ -816,6 +816,26 @@
       (ok (equal created seen)
           "newest first, every task once, oldest last"))))
 
+(deftest list-and-evict-by-status-change-order
+  (let ((agent (%input-required-agent)))
+    (setf (a2a-protocol:a2a-agent-max-tasks agent) 2)
+    (flet ((send-one ()
+             (a2a-protocol:a2a-task-id
+              (a2a-protocol:send-message agent (a2a-protocol:make-a2a-message :text "x"))))
+           (listed-ids ()
+             (mapcar #'a2a-protocol:a2a-task-id
+                     (getf (a2a-protocol:list-tasks agent) :tasks))))
+      ;; Make the lexical tie-breaker give the wrong answer on every clock.
+      (destructuring-bind (low high) (sort (list (send-one) (send-one)) #'string<)
+        (let ((tick (get-internal-real-time)))
+          (dolist (id (list high low))
+            (let ((task (a2a-protocol:cancel-task agent id)))
+              (setf (a2a-protocol::%task-status-changed-at
+                     (a2a-protocol::a2a-task-status task)) tick))))
+        (ok (equal (list low high) (listed-ids)) "last cancellation first")
+        (let ((new (send-one)))
+          (ok (equal (list new low) (listed-ids)) "first cancellation evicted"))))))
+
 (defun %rfc3339-in-plus-one (unix-seconds)
   "UNIX-SECONDS as local time at +01:00, whole seconds."
   (multiple-value-bind (sec min hour day month year)
