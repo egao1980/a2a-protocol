@@ -1,10 +1,9 @@
 (defsystem "a2a-protocol"
-  :version "0.8.3"
+  :version "0.8.4"
   :description "CLOS Agent2Agent protocol for cl-stack (A2A 1.0)"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "rpc-protocol" "0.3.0") "json-protocol" "json-backend-jzon"
-               "secrets-protocol" "crypto-backend-ironclad"
+  :depends-on ((:version "rpc-protocol" "0.3.0") (:version "json-protocol" "0.22.0") "secrets-protocol" "crypto-backend-ironclad"
                (:version "concurrency-protocol" "0.1.1")
                (:version "datetime-protocol" "0.8.0")
                ;; wire types are stack-schema classes (#24); dump-field, :nil-is-absent (#39)
